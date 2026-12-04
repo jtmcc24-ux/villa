@@ -30,6 +30,7 @@ from vesuvius.ink_detection.data.geometry import (
     select_flat_pixels_via_stored_resolution,
 )
 from vesuvius.ink_detection.data.normalization import normalize_image
+from vesuvius.ink_detection.inference import patch_order as patch_order_lib
 from vesuvius.ink_detection.inference.inference_runtime import (
     DEVICE_CHOICES,
     TargetModel,
@@ -146,6 +147,19 @@ def parse_args(argv: Sequence[str] | None = None):
         help="Device for the model. auto picks CUDA, then MPS, then CPU; --gpus implies CUDA.",
     )
     parser.add_argument("--gpus", default=None)
+    parser.add_argument(
+        "--patch-order",
+        choices=("lex", "auto"),
+        default="lex",
+        help=(
+            "Patch execution order. 'lex' runs patches in planned (z, y, x) order. "
+            "'auto' runs them in a verified exact order (every pair of overlapping "
+            "patches keeps its planned relative order, so outputs are identical) "
+            "when that is predicted to hold fewer chunk buffers in memory at once, "
+            "e.g. for z-ranges much thinner than their yx extent; otherwise it keeps "
+            "'lex'. The prediction is logged before inference."
+        ),
+    )
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--max-target-chunks", type=int, default=None)
     parser.add_argument("--cache-dir", type=Path, default=None)
@@ -926,6 +940,36 @@ def _load_native_model(payload, config, args) -> NativeModelBundle:
     )
 
 
+def log_patch_order(choice: patch_order_lib.OrderChoice) -> None:
+    """Log the chosen execution order and its predicted accumulator peak."""
+
+    gib = 2**30
+    LOGGER.info(
+        "Patch order: %s (%s); predicted peak open chunks=%d (%.2f GiB of float32 "
+        "accumulator buffers) vs planned order %d (%.2f GiB); exact candidates %d/%d, "
+        "overlapping pairs checked %d",
+        "planned (lex)" if choice.order is None else f"key {choice.key}",
+        choice.reason,
+        choice.peak_chunks,
+        choice.peak_bytes / gib,
+        choice.lex_peak_chunks,
+        choice.lex_peak_bytes / gib,
+        choice.candidates_valid,
+        choice.candidates_checked,
+        choice.overlapping_pairs,
+    )
+
+
+def choose_execution_order(args, plan: NativePlan) -> tuple[int, ...] | None:
+    """Return patch indices in execution order, or None for the planned order."""
+
+    if getattr(args, "patch_order", "lex") != "auto":
+        return None
+    choice = patch_order_lib.choose_patch_order(plan)
+    log_patch_order(choice)
+    return choice.order
+
+
 def run_native_inference(
     *,
     args,
@@ -938,10 +982,13 @@ def run_native_inference(
     """Execute native patch loading, prediction, and chunk accumulation."""
 
     effective_batch_size = int(args.batch_size) * max(1, len(args.gpu_ids))
+    order = choose_execution_order(args, plan)
     loader_kwargs = {
         "dataset": dataset,
         "batch_size": effective_batch_size,
         "shuffle": False,
+        # A verified exact permutation of the planned patches, or planned order.
+        "sampler": None if order is None else list(order),
         "num_workers": int(args.num_workers),
         "pin_memory": bundle.device.type == "cuda",
         "drop_last": False,
@@ -1078,6 +1125,7 @@ def run_command(args) -> int:
     plan, payload, config = _plan_from_args(args)
     summarize_plan(plan)
     if args.plan_only:
+        choose_execution_order(args, plan)
         return 0
     bundle = _load_native_model(payload, config, args)
     arrays = create_output_zarr(
