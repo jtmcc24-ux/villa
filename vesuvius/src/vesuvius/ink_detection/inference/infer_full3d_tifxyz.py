@@ -146,6 +146,24 @@ def parse_args(argv: Sequence[str] | None = None):
         help="Device for the model. auto picks CUDA, then MPS, then CPU; --gpus implies CUDA.",
     )
     parser.add_argument("--gpus", default=None)
+    parser.add_argument(
+        "--accumulator-max-gb",
+        type=float,
+        default=None,
+        help=(
+            "Cap the float32 chunk-accumulation buffers held in RAM at this many GiB "
+            "(off by default: no cap). Chunks beyond the cap are spilled losslessly to "
+            "--accumulator-spill-dir and read back before their next contribution, so "
+            "the output is unchanged. Caps only these buffers, not total process memory."
+        ),
+    )
+    parser.add_argument(
+        "--accumulator-spill-dir",
+        type=Path,
+        default=None,
+        help="Spill directory for --accumulator-max-gb (default: <output_zarr>.accum-spill). "
+        "Must not exist; it is deleted when the run ends.",
+    )
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--max-target-chunks", type=int, default=None)
     parser.add_argument("--cache-dir", type=Path, default=None)
@@ -157,6 +175,14 @@ def parse_args(argv: Sequence[str] | None = None):
         (args.num_workers >= 0, "--num-workers must be >= 0"),
         (args.prefetch_factor > 0, "--prefetch-factor must be positive"),
         (args.downsample_workers > 0, "--downsample-workers must be positive"),
+        (
+            args.accumulator_max_gb is None or args.accumulator_max_gb > 0,
+            "--accumulator-max-gb must be positive",
+        ),
+        (
+            args.accumulator_spill_dir is None or args.accumulator_max_gb is not None,
+            "--accumulator-spill-dir needs --accumulator-max-gb",
+        ),
         (
             args.tta_batch_size is None or args.tta_batch_size > 0,
             "--tta-batch-size must be positive",
@@ -953,12 +979,20 @@ def run_native_inference(
             multiprocessing_context="spawn",
         )
     loader = DataLoader(**loader_kwargs)
-    accumulator = ChunkAccumulator3D(
-        output=output,
-        target_chunks=set(plan.target_chunks),
-        contribution_counts=plan.contribution_counts,
-        chunk_shape_zyx=plan.chunk_shape_zyx,
-    )
+    from vesuvius.ink_detection.inference import chunk_spill
+
+    accumulator = chunk_spill.make_accumulator(args, plan, output)
+    try:
+        _accumulate_predictions(args, bundle, loader, plan, accumulator, importance_map)
+    finally:
+        close = getattr(accumulator, "close", None)
+        if close is not None:
+            close()
+    if hasattr(accumulator, "summary"):
+        LOGGER.info("Accumulator spill: %s", accumulator.summary())
+
+
+def _accumulate_predictions(args, bundle, loader, plan, accumulator, importance_map) -> None:
     autocast = (
         torch.autocast(
             device_type="cuda", enabled=True, dtype=bundle.amp_dtype
@@ -1077,6 +1111,11 @@ def run_command(args) -> int:
 
     plan, payload, config = _plan_from_args(args)
     summarize_plan(plan)
+    from vesuvius.ink_detection.inference import chunk_spill
+
+    chunk_spill.preflight(
+        args, plan, remove_stale=bool(getattr(args, "overwrite", False)) and not args.plan_only
+    )
     if args.plan_only:
         return 0
     bundle = _load_native_model(payload, config, args)

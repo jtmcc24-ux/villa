@@ -1,0 +1,322 @@
+"""RAM-capped native 3D accumulation with lossless disk spill (--accumulator-max-gb)."""
+
+from __future__ import annotations
+
+import logging
+import math
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from vc_reader.reader import ZarrReader, ZarrWriter, open_group
+
+from vesuvius.ink_detection.inference import chunk_spill
+from vesuvius.ink_detection.inference import infer_full3d_tifxyz as native
+
+CHUNK_BYTES = 2 * 4 * 16**3  # probability + weight float32 for a 16^3 chunk
+
+
+def _dense_plan(shape, *, chunk=16, patch=32, overlap=0.5, zrange=None, targets=None):
+    chunk_zyx, patch_zyx = (chunk,) * 3, (patch,) * 3
+    grid = [math.ceil(shape[axis] / chunk) for axis in range(3)]
+    z0, z1 = zrange or (0, shape[0])
+    if targets is None:
+        targets = {
+            native.ChunkId(z, y, x)
+            for z in range(z0 // chunk, math.ceil(z1 / chunk))
+            for y in range(grid[1])
+            for x in range(grid[2])
+        }
+    stride = tuple(max(1, int(round(size * (1.0 - overlap)))) for size in patch_zyx)
+    patches = native.build_patch_plan_for_chunks(
+        target_chunks=targets, array_shape_zyx=shape, chunk_shape_zyx=chunk_zyx,
+        patch_size_zyx=patch_zyx, stride_zyx=stride,
+    )
+    counts = native.compute_chunk_contribution_counts(
+        patches, target_chunks=set(targets), array_shape_zyx=shape,
+        chunk_shape_zyx=chunk_zyx, patch_size_zyx=patch_zyx,
+    )
+    return native.NativePlan(
+        volume_path="memory://spill", array_shape_zyx=tuple(shape), chunk_shape_zyx=chunk_zyx,
+        occupied_chunks=frozenset(targets), expanded_chunks=frozenset(targets),
+        target_chunks=frozenset(targets), patches=tuple(patches), contribution_counts=counts,
+        patch_size_zyx=patch_zyx, stride_zyx=stride,
+    )
+
+
+FIXTURES = {
+    "wide": dict(shape=(64, 96, 128)),
+    "odd-clamped": dict(shape=(54, 90, 106)),
+    "overlap-0.25": dict(shape=(64, 96, 112), overlap=0.25),
+    "overlap-0": dict(shape=(48, 96, 112), overlap=0.0),
+    "z-range": dict(shape=(96, 128, 144), zrange=(40, 60)),
+    "sparse": dict(shape=(48, 160, 160), targets={
+        native.ChunkId(0, 2, 3), native.ChunkId(1, 7, 1), native.ChunkId(2, 9, 9), native.ChunkId(1, 2, 4)}),
+}
+
+
+def _capture(cls):
+    class Capturing(cls):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.floats = {}
+            self.flush_order = []
+            self.open_peak = 0
+
+        def _buffers(self, chunk):
+            buffers = super()._buffers(chunk)
+            self.open_peak = max(self.open_peak, len(self.buffers) + len(getattr(self, "_spilled", ())))
+            return buffers
+
+        def _flush(self, chunk):
+            probability, weight = self.buffers[chunk]
+            self.floats[chunk] = (probability.copy(), weight.copy())
+            self.flush_order.append(chunk)
+            super()._flush(chunk)
+
+    return Capturing
+
+
+def _accumulate(plan, accumulator_cls=native.ChunkAccumulator3D, seed=0, **extra):
+    rng = np.random.default_rng(seed)
+    weights = native.create_importance_map(plan.patch_size_zyx, mode="gaussian")
+    output = np.zeros(plan.array_shape_zyx, np.uint8)
+    accumulator = _capture(accumulator_cls)(
+        output=output, target_chunks=set(plan.target_chunks),
+        contribution_counts=plan.contribution_counts, chunk_shape_zyx=plan.chunk_shape_zyx, **extra,
+    )
+    try:
+        for patch in plan.patches:
+            probabilities = (1.0 / (1.0 + np.exp(-rng.normal(0.0, 3.0, plan.patch_size_zyx)))).astype(np.float32)
+            accumulator.add_patch(patch_start_zyx=(patch.z0, patch.y0, patch.x0),
+                                  probabilities=probabilities, weights=weights)
+        accumulator.flush_remaining()
+    finally:
+        if hasattr(accumulator, "close"):
+            accumulator.close()
+    return output, accumulator
+
+
+def _assert_identical(reference, ref_out, candidate, out):
+    assert np.array_equal(out, ref_out)
+    assert candidate.flush_order == reference.flush_order
+    for chunk, (probability, weight) in reference.floats.items():
+        got_probability, got_weight = candidate.floats[chunk]
+        assert np.array_equal(probability.view(np.uint32), got_probability.view(np.uint32))
+        assert np.array_equal(weight.view(np.uint32), got_weight.view(np.uint32))
+
+
+@pytest.mark.parametrize("name", sorted(FIXTURES))
+@pytest.mark.parametrize("cap_chunks", [0.001, 3, 10**6])
+def test_capped_accumulation_is_bit_identical(tmp_path, name, cap_chunks):
+    plan = _dense_plan(**FIXTURES[name])
+    ref_out, reference = _accumulate(plan)
+    spill_dir = tmp_path / "spill"
+    out, capped = _accumulate(
+        plan, chunk_spill.SpillingChunkAccumulator3D,
+        max_bytes=max(1, int(cap_chunks * CHUNK_BYTES)), spill_dir=spill_dir,
+    )
+    _assert_identical(reference, ref_out, capped, out)
+    stats = capped.summary()
+    assert stats["peak_resident_bytes"] <= max(capped.max_bytes, CHUNK_BYTES)
+    if cap_chunks <= 3 and reference.open_peak > 3:
+        assert stats["spill_writes"] > 0 and stats["spill_reads"] == stats["spill_writes"]
+    if cap_chunks == 10**6:
+        assert stats["spill_writes"] == 0
+    assert not spill_dir.exists()
+
+
+def test_resident_memory_stays_bounded_as_the_volume_widens(tmp_path):
+    cap = 4 * CHUNK_BYTES
+    rows = []
+    for width in (64, 128, 192):
+        plan = _dense_plan((48, width, width))
+        _, reference = _accumulate(plan)
+        out, capped = _accumulate(plan, chunk_spill.SpillingChunkAccumulator3D,
+                                  max_bytes=cap, spill_dir=tmp_path / f"spill{width}")
+        rows.append((reference.open_peak, capped.summary()["peak_resident_bytes"]))
+    assert rows[0][0] < rows[1][0] < rows[2][0]  # uncapped peak grows with the yx footprint
+    assert all(resident <= cap for _, resident in rows)  # capped residency does not
+
+
+def test_predicted_peak_bounds_the_real_accumulator():
+    for spec in FIXTURES.values():
+        plan = _dense_plan(**spec)
+        _, reference = _accumulate(plan)
+        chunks, nbytes = chunk_spill.predict_open_chunk_peak(plan)
+        assert reference.open_peak <= chunks and nbytes <= chunks * CHUNK_BYTES
+
+
+class _Interrupt(Exception):
+    pass
+
+
+def _spill_then(tmp_path, damage):
+    plan = _dense_plan((48, 160, 160))
+    spill_dir = tmp_path / "spill"
+    accumulator = chunk_spill.SpillingChunkAccumulator3D(
+        output=np.zeros(plan.array_shape_zyx, np.uint8), target_chunks=set(plan.target_chunks),
+        contribution_counts=plan.contribution_counts, chunk_shape_zyx=plan.chunk_shape_zyx,
+        max_bytes=CHUNK_BYTES, spill_dir=spill_dir,
+    )
+    weights = native.create_importance_map(plan.patch_size_zyx, mode="gaussian")
+    probabilities = np.full(plan.patch_size_zyx, 0.5, np.float32)
+    damaged = False
+    try:
+        for patch in plan.patches:
+            if accumulator._spilled and not damaged:
+                chunk = next(iter(accumulator._spilled))
+                damage(accumulator._path(chunk))
+                damaged = True
+            accumulator.add_patch(patch_start_zyx=(patch.z0, patch.y0, patch.x0),
+                                  probabilities=probabilities, weights=weights)
+        accumulator.flush_remaining()
+    finally:
+        accumulator.close()
+    assert not spill_dir.exists()
+
+
+@pytest.mark.parametrize("damage", [
+    lambda path: path.write_bytes(path.read_bytes()[:-4]),  # truncated
+    lambda path: path.write_bytes(b"\x01" + path.read_bytes()[1:]),  # corrupted
+    lambda path: path.unlink(),  # missing
+])
+def test_damaged_spill_files_stop_the_run(tmp_path, damage):
+    with pytest.raises(chunk_spill.SpillError):
+        _spill_then(tmp_path, damage)
+
+
+def test_full_spill_drive_stops_the_run(tmp_path, monkeypatch):
+    real = chunk_spill.shutil.disk_usage
+    monkeypatch.setattr(chunk_spill.shutil, "disk_usage",
+                        lambda path: real(path)._replace(free=chunk_spill.SPILL_FREE_RESERVE_BYTES))
+    with pytest.raises(chunk_spill.SpillError, match="full"):
+        _spill_then(tmp_path, lambda path: None)
+
+
+def test_failed_write_leaves_no_trusted_file_and_cleans_up(tmp_path, monkeypatch):
+    real_replace = chunk_spill.os.replace
+
+    def failing_replace(src, dst):
+        raise OSError("simulated interrupted write")
+
+    monkeypatch.setattr(chunk_spill.os, "replace", failing_replace)
+    with pytest.raises(OSError, match="interrupted"):
+        _spill_then(tmp_path, lambda path: None)
+    monkeypatch.setattr(chunk_spill.os, "replace", real_replace)
+
+
+def test_existing_spill_directory_is_refused(tmp_path):
+    plan = _dense_plan((32, 64, 64))
+    (tmp_path / "spill").mkdir()
+    with pytest.raises(chunk_spill.SpillError, match="already exists"):
+        chunk_spill.SpillingChunkAccumulator3D(
+            output=np.zeros(plan.array_shape_zyx, np.uint8), target_chunks=set(plan.target_chunks),
+            contribution_counts=plan.contribution_counts, chunk_shape_zyx=plan.chunk_shape_zyx,
+            max_bytes=CHUNK_BYTES, spill_dir=tmp_path / "spill",
+        )
+
+
+def test_preflight_checks_stale_directories_and_free_space(tmp_path, monkeypatch, caplog):
+    plan = _dense_plan((64, 96, 128))
+    args = SimpleNamespace(output_zarr=tmp_path / "out.zarr", accumulator_max_gb=CHUNK_BYTES / 2**30,
+                           accumulator_spill_dir=None)
+    assert chunk_spill.preflight(SimpleNamespace(accumulator_max_gb=None), plan) is None
+    caplog.set_level(logging.INFO)
+    result = chunk_spill.preflight(args, plan)
+    assert result.spill_dir == tmp_path / "out.zarr.accum-spill"
+    assert result.spill_bound_bytes == result.predicted_peak_bytes - CHUNK_BYTES
+    assert "not model, activations" in caplog.text
+    stale = tmp_path / "out.zarr.accum-spill"
+    stale.mkdir()
+    with pytest.raises(chunk_spill.SpillError, match="already exists"):
+        chunk_spill.preflight(args, plan)
+    chunk_spill.preflight(args, plan, remove_stale=True)
+    assert not stale.exists()
+    real = chunk_spill.shutil.disk_usage
+    monkeypatch.setattr(chunk_spill.shutil, "disk_usage", lambda path: real(path)._replace(free=1024))
+    with pytest.raises(chunk_spill.SpillError, match="Not enough free space"):
+        chunk_spill.preflight(args, plan)
+
+
+def test_cli_options():
+    common = ["surface", "model.pth", "out.zarr"]
+    args = native.parse_args(common)
+    assert args.accumulator_max_gb is None and args.accumulator_spill_dir is None
+    args = native.parse_args([*common, "--accumulator-max-gb", "2.5", "--accumulator-spill-dir", "D:/s"])
+    assert args.accumulator_max_gb == 2.5
+    for bad in (["--accumulator-max-gb", "0"], ["--accumulator-spill-dir", "x"]):
+        with pytest.raises(SystemExit):
+            native.parse_args([*common, *bad])
+
+
+def _command(tmp_path, monkeypatch, plan, name, *, cap=None, fail_at=None, overwrite=False):
+    from vesuvius.ink_detection.config import NormalizationConfig
+
+    config = SimpleNamespace(data=SimpleNamespace(
+        mode="full_3d", normalization=NormalizationConfig.from_value("none"),
+        volume_auth_json=None, volume_cache_dir=None, volume_cache_max_gb=None,
+    ))
+    volume_path = tmp_path / "input.zarr"
+    if not volume_path.exists():
+        writer = ZarrWriter.create(volume_path, shape=plan.array_shape_zyx, chunks=plan.chunk_shape_zyx, dtype="uint8")
+        writer[...] = np.random.default_rng(5).integers(0, 256, plan.array_shape_zyx, dtype=np.uint8)
+    volume = ZarrReader.open(volume_path)
+    calls = {"n": 0}
+
+    class Model(torch.nn.Module):
+        def forward(self, images):
+            calls["n"] += 1
+            if fail_at is not None and calls["n"] == fail_at:
+                raise KeyboardInterrupt
+            x = images[:, :1]
+            return 6.0 * torch.sin(x * 12.9898 + x.roll(1, -1) * 4.1414) + 0.5 * x
+
+    bundle = native.NativeModelBundle(model=Model(), device=torch.device("cpu"), amp_dtype=None)
+    monkeypatch.setattr(native, "_plan_from_args", lambda args: (plan, object(), config))
+    monkeypatch.setattr(native, "_load_native_model", lambda *args: bundle)
+    monkeypatch.setattr(native, "_open_shared_volume", lambda *a, **k: volume)
+    args = SimpleNamespace(
+        plan_only=False, checkpoint=tmp_path / "model.ckpt", tifxyz_dir=tmp_path, output_zarr=tmp_path / name,
+        resolution="0", overwrite=overwrite, blend_mode="gaussian", tta=False, tta_batch_size=None,
+        batch_size=2, gpu_ids=[], num_workers=0, prefetch_factor=2, cache_dir=None, cache_max_gb=None,
+        downsample_workers=1, accumulator_max_gb=cap, accumulator_spill_dir=None,
+    )
+    assert native.run_command(args) == 0
+    return tmp_path / name
+
+
+def _stored(root):
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in sorted(root.rglob("*"))
+            if p.is_file() and p.name not in (".zattrs", ".zgroup")}
+
+
+def test_command_with_a_tiny_cap_writes_byte_identical_six_levels(tmp_path, monkeypatch, caplog):
+    plan = _dense_plan((64, 96, 128))
+    plain = _command(tmp_path, monkeypatch, plan, "plain.zarr")
+    caplog.set_level(logging.INFO)
+    capped = _command(tmp_path, monkeypatch, plan, "capped.zarr", cap=2 * CHUNK_BYTES / 2**30)
+    assert "'spill_writes': 0" not in caplog.text and "Accumulator spill:" in caplog.text
+    assert sorted(open_group(capped).array_keys()) == [str(level) for level in range(6)]
+    assert _stored(plain) == _stored(capped) and _stored(plain)
+    assert not (tmp_path / "capped.zarr.accum-spill").exists()
+
+
+def test_interrupted_command_cleans_up_and_a_rerun_matches(tmp_path, monkeypatch):
+    plan = _dense_plan((64, 96, 128))
+    plain = _command(tmp_path, monkeypatch, plan, "plain.zarr")
+    cap = 2 * CHUNK_BYTES / 2**30
+    with pytest.raises(KeyboardInterrupt):
+        _command(tmp_path, monkeypatch, plan, "capped.zarr", cap=cap, fail_at=20)
+    assert not (tmp_path / "capped.zarr.accum-spill").exists()
+    rerun = _command(tmp_path, monkeypatch, plan, "capped.zarr", cap=cap, overwrite=True)
+    assert _stored(plain) == _stored(rerun)
+
+
+def test_stale_spill_directory_blocks_a_new_run_before_output_is_created(tmp_path, monkeypatch):
+    plan = _dense_plan((32, 64, 64))
+    (tmp_path / "out.zarr.accum-spill").mkdir()
+    with pytest.raises(chunk_spill.SpillError):
+        _command(tmp_path, monkeypatch, plan, "out.zarr", cap=0.001)
+    assert not (tmp_path / "out.zarr").exists()
