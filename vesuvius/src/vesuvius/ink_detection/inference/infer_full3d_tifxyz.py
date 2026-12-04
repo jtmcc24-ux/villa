@@ -443,6 +443,39 @@ def build_native_plan(
     target = set(expanded if write_region == "expanded" else occupied)
     if max_target_chunks is not None and len(target) > max_target_chunks:
         target = set(sorted(target)[:max_target_chunks])
+    return plan_target_chunks(
+        volume_path=volume_path,
+        array_shape_zyx=array_shape_zyx,
+        chunk_shape_zyx=chunk_shape_zyx,
+        occupied_chunks=occupied,
+        expanded_chunks=expanded,
+        target_chunks=target,
+        patch_size_zyx=patch_size_zyx,
+        overlap=overlap,
+    )
+
+
+def plan_target_chunks(
+    *,
+    volume_path: str,
+    array_shape_zyx: tuple[int, int, int],
+    chunk_shape_zyx: tuple[int, int, int],
+    occupied_chunks: Iterable[ChunkId],
+    expanded_chunks: Iterable[ChunkId],
+    target_chunks: Iterable[ChunkId],
+    patch_size_zyx: tuple[int, int, int],
+    overlap: float,
+) -> NativePlan:
+    """Cover chosen target chunks with the global patch grid and count contributions."""
+
+    array_shape_zyx = _validate_zyx_shape("array_shape_zyx", array_shape_zyx)
+    chunk_shape_zyx = _validate_zyx_shape("chunk_shape_zyx", chunk_shape_zyx)
+    patch_size_zyx = _validate_zyx_shape("patch_size_zyx", patch_size_zyx)
+    if not 0.0 <= float(overlap) < 1.0:
+        raise ValueError(f"overlap must be in [0, 1), got {overlap}")
+    occupied = set(occupied_chunks)
+    expanded = set(expanded_chunks)
+    target = set(target_chunks)
     stride = tuple(
         max(1, int(round(size * (1.0 - float(overlap)))))
         for size in patch_size_zyx
@@ -748,7 +781,7 @@ class NativePatchDataset(Dataset):
     def __init__(
         self,
         *,
-        tifxyz_dir: Path,
+        tifxyz_dir: Path | None,
         volume_path: str,
         resolution: str,
         patches: Sequence[PatchSpec],
@@ -757,12 +790,14 @@ class NativePatchDataset(Dataset):
         cache_dir=None,
         cache_max_gb=None,
     ) -> None:
-        self.tifxyz_dir = Path(tifxyz_dir)
+        self.mode = str(config.data.mode)
+        if tifxyz_dir is None and self.mode == "full_3d_single_wrap":
+            raise ValueError("mode 'full_3d_single_wrap' needs a tifxyz surface")
+        self.tifxyz_dir = None if tifxyz_dir is None else Path(tifxyz_dir)
         self.volume_path = str(volume_path)
         self.resolution = str(resolution)
         self.patches = tuple(patches)
         self.patch_size_zyx = tuple(int(value) for value in patch_size_zyx)
-        self.mode = str(config.data.mode)
         self.normalization = config.data.normalization
         self.cache_dir = cache_dir
         self.cache_max_gb = cache_max_gb
