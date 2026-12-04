@@ -78,8 +78,9 @@ def _capture(cls):
     return Capturing
 
 
-def _accumulate(plan, accumulator_cls=native.ChunkAccumulator3D, seed=0, **extra):
+def _accumulate(plan, accumulator_cls=native.ChunkAccumulator3D, seed=0, order=None, **extra):
     rng = np.random.default_rng(seed)
+    patches = plan.patches if order is None else [plan.patches[i] for i in order]
     weights = native.create_importance_map(plan.patch_size_zyx, mode="gaussian")
     output = np.zeros(plan.array_shape_zyx, np.uint8)
     accumulator = _capture(accumulator_cls)(
@@ -87,7 +88,7 @@ def _accumulate(plan, accumulator_cls=native.ChunkAccumulator3D, seed=0, **extra
         contribution_counts=plan.contribution_counts, chunk_shape_zyx=plan.chunk_shape_zyx, **extra,
     )
     try:
-        for patch in plan.patches:
+        for patch in patches:
             probabilities = (1.0 / (1.0 + np.exp(-rng.normal(0.0, 3.0, plan.patch_size_zyx)))).astype(np.float32)
             accumulator.add_patch(patch_start_zyx=(patch.z0, patch.y0, patch.x0),
                                   probabilities=probabilities, weights=weights)
@@ -251,7 +252,7 @@ def test_cli_options():
             native.parse_args([*common, *bad])
 
 
-def _command(tmp_path, monkeypatch, plan, name, *, cap=None, fail_at=None, overwrite=False):
+def _command(tmp_path, monkeypatch, plan, name, *, cap=None, fail_at=None, overwrite=False, eviction=None):
     from vesuvius.ink_detection.config import NormalizationConfig
 
     config = SimpleNamespace(data=SimpleNamespace(
@@ -282,6 +283,7 @@ def _command(tmp_path, monkeypatch, plan, name, *, cap=None, fail_at=None, overw
         resolution="0", overwrite=overwrite, blend_mode="gaussian", tta=False, tta_batch_size=None,
         batch_size=2, gpu_ids=[], num_workers=0, prefetch_factor=2, cache_dir=None, cache_max_gb=None,
         downsample_workers=1, accumulator_max_gb=cap, accumulator_spill_dir=None,
+        accumulator_eviction=eviction,
     )
     assert native.run_command(args) == 0
     return tmp_path / name
@@ -320,3 +322,133 @@ def test_stale_spill_directory_blocks_a_new_run_before_output_is_created(tmp_pat
     with pytest.raises(chunk_spill.SpillError):
         _command(tmp_path, monkeypatch, plan, "out.zarr", cap=0.001)
     assert not (tmp_path / "out.zarr").exists()
+
+
+# --- next-use eviction --------------------------------------------------------------
+
+
+def _schedule(plan, order=None):
+    patches = plan.patches if order is None else [plan.patches[i] for i in order]
+    return chunk_spill.NextUseSchedule(
+        [(p.z0, p.y0, p.x0) for p in patches], patch_size_zyx=plan.patch_size_zyx,
+        chunk_shape_zyx=plan.chunk_shape_zyx, array_shape_zyx=plan.array_shape_zyx,
+        target_chunks=plan.target_chunks,
+    )
+
+
+def _wavefront(plan, key=(6, 4, 1)):
+    starts = np.asarray([(p.z0, p.y0, p.x0) for p in plan.patches])
+    index = np.stack([np.searchsorted(np.unique(starts[:, a]), starts[:, a]) for a in range(3)], axis=1)
+    return list(np.lexsort((np.arange(len(starts)), index @ np.asarray(key))))
+
+
+def test_schedule_matches_brute_force_next_use():
+    plan = _dense_plan(**FIXTURES["odd-clamped"])
+    order = _wavefront(plan)
+    schedule = _schedule(plan, order)
+    uses = {}
+    for step, i in enumerate(order):
+        p = plan.patches[i]
+        start = (p.z0, p.y0, p.x0)
+        stop = tuple(start[a] + plan.patch_size_zyx[a] for a in range(3))
+        for chunk in native.chunks_overlapping_box(start, stop, chunk_shape_zyx=plan.chunk_shape_zyx,
+                                                   array_shape_zyx=plan.array_shape_zyx):
+            if chunk in plan.target_chunks:
+                uses.setdefault(chunk, []).append(step)
+    assert schedule.contributions == sum(map(len, uses.values()))
+    for step in range(0, len(order) + 1, 3):  # monotonic queries, as the accumulator makes them
+        for chunk, steps in sorted(uses.items()):
+            expected = next((s for s in steps if s >= step), schedule.NEVER)
+            assert schedule.next_use(chunk, step) == expected
+    assert {len(v) for v in uses.values()} and all(
+        len(uses[c]) == plan.contribution_counts[c] for c in uses)
+
+
+@pytest.mark.parametrize("name", sorted(FIXTURES))
+@pytest.mark.parametrize("cap_chunks", [3])
+@pytest.mark.parametrize("ordering", ["planned", "wavefront"])
+def test_next_use_eviction_is_bit_identical_and_spills_no_more(tmp_path, name, cap_chunks, ordering):
+    plan = _dense_plan(**FIXTURES[name])
+    order = None if ordering == "planned" else _wavefront(plan)
+    ref_out, reference = _accumulate(plan, order=order)
+    results = {}
+    for eviction in ("lru", "next-use"):
+        out, capped = _accumulate(
+            plan, chunk_spill.SpillingChunkAccumulator3D, order=order,
+            max_bytes=max(1, int(cap_chunks * CHUNK_BYTES)), spill_dir=tmp_path / eviction,
+            eviction=eviction, schedule=_schedule(plan, order) if eviction == "next-use" else None,
+        )
+        _assert_identical(reference, ref_out, capped, out)
+        assert not capped.summary()["schedule_fallback"]
+        results[eviction] = capped.summary()
+    assert results["next-use"]["spill_writes"] <= results["lru"]["spill_writes"]
+    assert results["next-use"]["schedule_bytes"] > 0
+
+
+def test_next_use_reduces_the_wavefront_thrash(tmp_path):
+    """LRU thrashes when the cap is below the open set of a wavefront order; next-use spills less."""
+    plan = _dense_plan((32, 256, 256))
+    order = _wavefront(plan, key=(34, 32, 1))
+    stats = {}
+    for eviction in ("lru", "next-use"):
+        _, capped = _accumulate(
+            plan, chunk_spill.SpillingChunkAccumulator3D, order=order, max_bytes=20 * CHUNK_BYTES,
+            spill_dir=tmp_path / eviction, eviction=eviction,
+            schedule=_schedule(plan, order) if eviction == "next-use" else None,
+        )
+        stats[eviction] = capped.summary()["spill_writes"]
+    assert stats["next-use"] < 0.6 * stats["lru"], stats
+
+
+def test_schedule_mismatch_falls_back_to_lru_without_changing_values(tmp_path, caplog):
+    plan = _dense_plan(**FIXTURES["wide"])
+    ref_out, reference = _accumulate(plan)
+    wrong = _schedule(plan, _wavefront(plan))  # a different order than the one executed
+    out, capped = _accumulate(plan, chunk_spill.SpillingChunkAccumulator3D, max_bytes=2 * CHUNK_BYTES,
+                              spill_dir=tmp_path / "s", eviction="next-use", schedule=wrong)
+    _assert_identical(reference, ref_out, capped, out)
+    assert capped.summary()["schedule_fallback"] and "eviction schedule" in caplog.text
+
+
+def test_next_use_needs_a_schedule_and_a_cap(tmp_path):
+    plan = _dense_plan((32, 64, 64))
+    with pytest.raises(ValueError):
+        chunk_spill.SpillingChunkAccumulator3D(
+            output=np.zeros(plan.array_shape_zyx, np.uint8), target_chunks=set(plan.target_chunks),
+            contribution_counts=plan.contribution_counts, chunk_shape_zyx=plan.chunk_shape_zyx,
+            max_bytes=CHUNK_BYTES, spill_dir=tmp_path / "s", eviction="next-use",
+        )
+    common = ["surface", "model.pth", "out.zarr"]
+    assert native.parse_args(common).accumulator_eviction is None
+    for policy in ("next-use", "lru"):
+        with pytest.raises(SystemExit):
+            native.parse_args([*common, "--accumulator-eviction", policy])
+        assert native.parse_args([*common, "--accumulator-max-gb", "1", "--accumulator-eviction", policy])
+
+
+def test_next_use_is_the_default_with_a_cap_and_lru_stays_selectable(tmp_path):
+    plan = _dense_plan((32, 64, 64))
+    output = np.zeros(plan.array_shape_zyx, np.uint8)
+    base = dict(output_zarr=tmp_path / "o.zarr", accumulator_spill_dir=None, accumulator_max_gb=1.0)
+    default = chunk_spill.make_accumulator(SimpleNamespace(**base), plan, output)
+    assert default.summary()["eviction"] == "next-use" and default.summary()["schedule_bytes"] > 0
+    default.close()
+    explicit = chunk_spill.make_accumulator(SimpleNamespace(**base, accumulator_eviction="lru"), plan, output)
+    assert explicit.summary()["eviction"] == "lru" and explicit.summary()["schedule_bytes"] == 0
+    explicit.close()
+    uncapped = chunk_spill.make_accumulator(SimpleNamespace(**{**base, "accumulator_max_gb": None}), plan, output)
+    assert type(uncapped) is native.ChunkAccumulator3D  # no cap: unchanged accumulator, no schedule
+
+
+def test_command_with_next_use_eviction_writes_byte_identical_six_levels(tmp_path, monkeypatch, caplog):
+    plan = _dense_plan((64, 96, 128))
+    plain = _command(tmp_path, monkeypatch, plan, "plain.zarr")
+    caplog.set_level(logging.INFO)
+    capped = _command(tmp_path, monkeypatch, plan, "next.zarr", cap=2 * CHUNK_BYTES / 2**30)  # default policy
+    assert "Next-use eviction schedule" in caplog.text and "'eviction': 'next-use'" in caplog.text
+    assert "'schedule_fallback': False" in caplog.text
+    assert _stored(plain) == _stored(capped) and _stored(plain)
+    caplog.clear()
+    lru = _command(tmp_path, monkeypatch, plan, "lru.zarr", cap=2 * CHUNK_BYTES / 2**30, eviction="lru")
+    assert "'eviction': 'lru'" in caplog.text and "Next-use eviction schedule" not in caplog.text
+    assert _stored(plain) == _stored(lru)

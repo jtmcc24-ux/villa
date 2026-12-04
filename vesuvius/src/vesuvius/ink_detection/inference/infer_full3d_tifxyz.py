@@ -164,6 +164,15 @@ def parse_args(argv: Sequence[str] | None = None):
         help="Spill directory for --accumulator-max-gb (default: <output_zarr>.accum-spill). "
         "Must not exist; it is deleted when the run ends.",
     )
+    parser.add_argument(
+        "--accumulator-eviction",
+        choices=("next-use", "lru"),
+        default=None,
+        help="Which chunk --accumulator-max-gb spills first (default next-use): 'next-use' the "
+        "one whose next contribution is furthest away in the known patch order (fewer spills; "
+        "falls back to lru if the order differs); 'lru' the least recently used. Never "
+        "changes output.",
+    )
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--max-target-chunks", type=int, default=None)
     parser.add_argument("--cache-dir", type=Path, default=None)
@@ -182,6 +191,10 @@ def parse_args(argv: Sequence[str] | None = None):
         (
             args.accumulator_spill_dir is None or args.accumulator_max_gb is not None,
             "--accumulator-spill-dir needs --accumulator-max-gb",
+        ),
+        (
+            args.accumulator_eviction is None or args.accumulator_max_gb is not None,
+            "--accumulator-eviction needs --accumulator-max-gb",
         ),
         (
             args.tta_batch_size is None or args.tta_batch_size > 0,

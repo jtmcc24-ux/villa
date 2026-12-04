@@ -7,8 +7,12 @@ which grows with the volume's yx footprint (e.g. ~63 GiB for 8064 x 8064 at
 128^3 chunks).
 
 ``SpillingChunkAccumulator3D`` keeps at most ``max_bytes`` of those buffers in
-RAM (least recently used first out, never the chunk being updated) and writes
-the others to raw float32 files. A spilled chunk is read back before its next
+RAM and writes
+the others to raw float32 files: by default the chunk whose next contribution
+is furthest away in the known patch execution order (Belady's rule), or the
+least recently used one (``--accumulator-eviction lru``, and automatically if
+the executed order ever differs from the schedule); never the chunk being
+updated. A spilled chunk is read back before its next
 contribution, so every addition happens in the same order on the same float32
 values as without a cap: outputs are byte-identical. Only the accumulator's
 buffers are capped; model weights, activations, batches, the plan and the
@@ -103,6 +107,55 @@ def predict_open_chunk_peak(plan, order=None) -> tuple[int, int]:
     return peak_chunks, peak_bytes
 
 
+class NextUseSchedule:
+    """When each chunk is next needed, from the known patch execution order.
+
+    Per target chunk, the increasing execution steps (positions in the patch
+    order) that contribute to it, found with the same ``chunks_overlapping_box``
+    the accumulator uses, plus a pointer that only moves forward. Only the
+    order of evictions depends on it, never a value.
+    """
+
+    NEVER = np.iinfo(np.int64).max
+
+    def __init__(self, starts_zyx, *, patch_size_zyx, chunk_shape_zyx, array_shape_zyx, target_chunks):
+        began = time.perf_counter()
+        targets = set(target_chunks)
+        steps: dict = {}
+        self.starts = tuple(tuple(int(v) for v in start) for start in starts_zyx)
+        for step, start in enumerate(self.starts):
+            stop = tuple(start[axis] + int(patch_size_zyx[axis]) for axis in range(3))
+            for chunk in native.chunks_overlapping_box(
+                start, stop, chunk_shape_zyx=chunk_shape_zyx, array_shape_zyx=array_shape_zyx
+            ):
+                if chunk in targets:
+                    steps.setdefault(chunk, []).append(step)
+        dtype = np.int32 if len(self.starts) < 2**31 else np.int64
+        self._steps = {chunk: np.asarray(values, dtype=dtype) for chunk, values in steps.items()}
+        self._pointer = dict.fromkeys(self._steps, 0)
+        self.contributions = sum(len(values) for values in self._steps.values())
+        self.build_seconds = time.perf_counter() - began
+
+    @property
+    def nbytes(self) -> int:
+        """Approximate metadata size (arrays plus per-chunk and per-patch entries)."""
+
+        arrays = sum(values.nbytes for values in self._steps.values())
+        return arrays + 250 * len(self._steps) + 150 * len(self.starts)
+
+    def next_use(self, chunk, step: int) -> int:
+        """First execution step >= ``step`` that contributes to ``chunk``."""
+
+        values = self._steps.get(chunk)
+        if values is None:
+            return self.NEVER
+        position = self._pointer[chunk]
+        while position < len(values) and values[position] < step:
+            position += 1
+        self._pointer[chunk] = position
+        return int(values[position]) if position < len(values) else self.NEVER
+
+
 @dataclass(frozen=True)
 class SpillPreflight:
     spill_dir: Path
@@ -162,10 +215,19 @@ def preflight(args, plan, *, order=None, remove_stale: bool = False) -> SpillPre
 class SpillingChunkAccumulator3D(native.ChunkAccumulator3D):
     """``ChunkAccumulator3D`` with at most ``max_bytes`` of chunk buffers in RAM."""
 
-    def __init__(self, *, max_bytes: int, spill_dir: Path, **kwargs) -> None:
+    def __init__(
+        self, *, max_bytes: int, spill_dir: Path, eviction: str = "lru", schedule=None, **kwargs
+    ) -> None:
         super().__init__(**kwargs)
         if int(max_bytes) <= 0:
             raise ValueError("max_bytes must be positive")
+        if eviction not in ("lru", "next-use"):
+            raise ValueError(f"unknown eviction policy {eviction!r}")
+        if eviction == "next-use" and schedule is None:
+            raise ValueError("next-use eviction needs the patch execution schedule")
+        self.eviction = eviction
+        self._schedule = schedule if eviction == "next-use" else None
+        self._step = -1
         self.max_bytes = int(max_bytes)
         self.spill_dir = Path(spill_dir)
         self.buffers = OrderedDict()  # LRU order: least recently used first
@@ -176,6 +238,9 @@ class SpillingChunkAccumulator3D(native.ChunkAccumulator3D):
             "spill_writes": 0, "spill_reads": 0, "bytes_written": 0, "bytes_read": 0,
             "peak_resident_bytes": 0, "peak_resident_chunks": 0, "peak_spill_bytes": 0,
             "peak_spill_chunks": 0, "write_seconds": 0.0, "read_seconds": 0.0,
+            "eviction": eviction, "schedule_fallback": False,
+            "schedule_bytes": 0 if self._schedule is None else self._schedule.nbytes,
+            "schedule_seconds": 0.0 if self._schedule is None else self._schedule.build_seconds,
         }
         try:
             self.spill_dir.mkdir(parents=True, exist_ok=False)
@@ -191,9 +256,38 @@ class SpillingChunkAccumulator3D(native.ChunkAccumulator3D):
     def _nbytes(self, chunk) -> int:
         return _chunk_nbytes(chunk, self.chunk_shape_zyx, self.array_shape_zyx)
 
+    def add_patch(self, *, patch_start_zyx, probabilities, weights) -> None:
+        if self._schedule is not None:
+            self._step += 1
+            starts = self._schedule.starts
+            if self._step >= len(starts) or tuple(int(v) for v in starts[self._step]) != tuple(
+                int(v) for v in patch_start_zyx
+            ):
+                # Eviction choice never changes values, so a schedule mismatch only costs speed.
+                LOGGER.warning(
+                    "Patch %s is not step %d of the eviction schedule; using least-recently-used "
+                    "eviction for the rest of the run",
+                    tuple(patch_start_zyx), self._step,
+                )
+                self._schedule = None
+                self.stats["schedule_fallback"] = True
+        super().add_patch(patch_start_zyx=patch_start_zyx, probabilities=probabilities, weights=weights)
+
+    def _victim(self, keep):
+        if self._schedule is None:
+            return next((c for c in self.buffers if c != keep), None)
+        victim, furthest = None, -1
+        for chunk in self.buffers:  # least recently used first, so ties keep LRU order
+            if chunk == keep:
+                continue
+            use = self._schedule.next_use(chunk, self._step)
+            if use > furthest:
+                victim, furthest = chunk, use
+        return victim
+
     def _make_room(self, needed: int, keep) -> None:
         while self._resident_bytes + needed > self.max_bytes:
-            victim = next((c for c in self.buffers if c != keep), None)
+            victim = self._victim(keep)
             if victim is None:
                 return  # the chunk being updated always stays resident
             self._spill(victim)
@@ -289,8 +383,16 @@ class SpillingChunkAccumulator3D(native.ChunkAccumulator3D):
         return {**self.stats, "max_bytes": self.max_bytes}
 
 
-def make_accumulator(args, plan, output):
-    """The accumulator for a run: capped and spilling with --accumulator-max-gb, else the plain one."""
+def make_accumulator(args, plan, output, *, schedule_starts=None):
+    """The accumulator for a run: capped and spilling with --accumulator-max-gb, else the plain one.
+
+    ``schedule_starts`` are the patch starts in the order they will be added
+    (default: ``plan.patches``, the order ``run_native_inference`` uses), for
+    next-use eviction (the default with a cap; ``--accumulator-eviction lru``
+    selects least-recently-used). A caller that adds patches in another order
+    must pass that order; otherwise the accumulator detects the mismatch and
+    falls back to least-recently-used, with identical output.
+    """
 
     kwargs = dict(
         output=output,
@@ -301,4 +403,21 @@ def make_accumulator(args, plan, output):
     max_gb = getattr(args, "accumulator_max_gb", None)
     if max_gb is None:
         return native.ChunkAccumulator3D(**kwargs)
-    return SpillingChunkAccumulator3D(max_bytes=int(float(max_gb) * GIB), spill_dir=spill_dir_for(args), **kwargs)
+    # Default: next-use, since the run knows its patch order; 'lru' only if asked for.
+    eviction = getattr(args, "accumulator_eviction", None) or "next-use"
+    schedule = None
+    if eviction == "next-use":
+        if schedule_starts is None:
+            schedule_starts = [(p.z0, p.y0, p.x0) for p in plan.patches]
+        schedule = NextUseSchedule(
+            schedule_starts, patch_size_zyx=plan.patch_size_zyx, chunk_shape_zyx=plan.chunk_shape_zyx,
+            array_shape_zyx=plan.array_shape_zyx, target_chunks=kwargs["target_chunks"],
+        )
+        LOGGER.info(
+            "Next-use eviction schedule: %d contributions, about %.1f MiB, built in %.2f s",
+            schedule.contributions, schedule.nbytes / 2**20, schedule.build_seconds,
+        )
+    return SpillingChunkAccumulator3D(
+        max_bytes=int(float(max_gb) * GIB), spill_dir=spill_dir_for(args), eviction=eviction,
+        schedule=schedule, **kwargs,
+    )
