@@ -1003,6 +1003,9 @@ def run_native_inference(
             close()
     if hasattr(accumulator, "summary"):
         LOGGER.info("Accumulator spill: %s", accumulator.summary())
+    check_complete = getattr(accumulator, "check_complete", None)
+    if check_complete is not None:
+        check_complete()
 
 
 def _accumulate_predictions(args, bundle, loader, plan, accumulator, importance_map) -> None:
@@ -1180,4 +1183,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Run the imported module, not this __main__ copy, so that modules importing it
+    # (chunk_spill) share its classes, such as ChunkId.
+    from vesuvius.ink_detection.inference.infer_full3d_tifxyz import main as _main
+
+    raise SystemExit(_main())

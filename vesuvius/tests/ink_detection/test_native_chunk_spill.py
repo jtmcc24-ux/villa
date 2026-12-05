@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import math
 from types import SimpleNamespace
@@ -252,7 +253,9 @@ def test_cli_options():
             native.parse_args([*common, *bad])
 
 
-def _command(tmp_path, monkeypatch, plan, name, *, cap=None, fail_at=None, overwrite=False, eviction=None):
+def _install_fakes(setattr_, tmp_path, plan, *, fail_at=None, zero=False):
+    """Replace checkpoint, model and volume loading with a tiny deterministic CPU model."""
+
     from vesuvius.ink_detection.config import NormalizationConfig
 
     config = SimpleNamespace(data=SimpleNamespace(
@@ -272,12 +275,19 @@ def _command(tmp_path, monkeypatch, plan, name, *, cap=None, fail_at=None, overw
             if fail_at is not None and calls["n"] == fail_at:
                 raise KeyboardInterrupt
             x = images[:, :1]
+            if zero:  # sigmoid(-100) rounds to 0 in uint8: a legitimate all-zero prediction
+                return torch.full_like(x, -100.0)
             return 6.0 * torch.sin(x * 12.9898 + x.roll(1, -1) * 4.1414) + 0.5 * x
 
     bundle = native.NativeModelBundle(model=Model(), device=torch.device("cpu"), amp_dtype=None)
-    monkeypatch.setattr(native, "_plan_from_args", lambda args: (plan, object(), config))
-    monkeypatch.setattr(native, "_load_native_model", lambda *args: bundle)
-    monkeypatch.setattr(native, "_open_shared_volume", lambda *a, **k: volume)
+    setattr_(native, "_plan_from_args", lambda args: (plan, object(), config))
+    setattr_(native, "_load_native_model", lambda *args: bundle)
+    setattr_(native, "_open_shared_volume", lambda *a, **k: volume)
+
+
+def _command(tmp_path, monkeypatch, plan, name, *, cap=None, fail_at=None, overwrite=False, eviction=None,
+             zero=False):
+    _install_fakes(monkeypatch.setattr, tmp_path, plan, fail_at=fail_at, zero=zero)
     args = SimpleNamespace(
         plan_only=False, checkpoint=tmp_path / "model.ckpt", tifxyz_dir=tmp_path, output_zarr=tmp_path / name,
         resolution="0", overwrite=overwrite, blend_mode="gaussian", tta=False, tta_batch_size=None,
@@ -437,7 +447,14 @@ def test_next_use_is_the_default_with_a_cap_and_lru_stays_selectable(tmp_path):
     assert explicit.summary()["eviction"] == "lru" and explicit.summary()["schedule_bytes"] == 0
     explicit.close()
     uncapped = chunk_spill.make_accumulator(SimpleNamespace(**{**base, "accumulator_max_gb": None}), plan, output)
-    assert type(uncapped) is native.ChunkAccumulator3D  # no cap: unchanged accumulator, no schedule
+    # No cap: the upstream accumulator plus completion tracking; no schedule, no spill.
+    assert type(uncapped) is chunk_spill.CheckedChunkAccumulator3D and not hasattr(uncapped, "_schedule")
+    for name in FIXTURES:
+        fixture = _dense_plan(**FIXTURES[name])
+        plain, _ = _accumulate(fixture)
+        checked, accumulator = _accumulate(fixture, chunk_spill.CheckedChunkAccumulator3D)
+        assert np.array_equal(plain, checked), name
+        accumulator.check_complete()
 
 
 def test_command_with_next_use_eviction_writes_byte_identical_six_levels(tmp_path, monkeypatch, caplog):
@@ -452,3 +469,128 @@ def test_command_with_next_use_eviction_writes_byte_identical_six_levels(tmp_pat
     lru = _command(tmp_path, monkeypatch, plan, "lru.zarr", cap=2 * CHUNK_BYTES / 2**30, eviction="lru")
     assert "'eviction': 'lru'" in caplog.text and "Next-use eviction schedule" not in caplog.text
     assert _stored(plain) == _stored(lru)
+
+
+# --- launched like `python -m` (a fresh __main__ copy of the module), in a subprocess -------
+# Regression for an owner verification run (5 Dec 2026): `python -m ...infer_full3d_tifxyz` loaded
+# the module twice (as __main__ and via chunk_spill's import). The two copies' ChunkId classes
+# never compare equal, so every contribution was skipped and an empty output exited 0.
+
+_LAUNCHER = """
+import importlib.util, runpy, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("spill_tests_launch", sys.argv[1])
+tests = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tests)
+tmp, name, cap = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+tests._install_fakes(setattr, tmp, tests._launch_plan())
+sys.argv = ["infer_full3d_tifxyz", str(tmp), str(tmp / "model.ckpt"), str(tmp / name),
+            "--batch-size", "2", "--num-workers", "0", *([] if cap == "none" else ["--accumulator-max-gb", cap])]
+# What `python -m` does: run the module's code as a new __main__ module.
+runpy.run_module("vesuvius.ink_detection.inference.infer_full3d_tifxyz", run_name="__main__", alter_sys=True)
+"""
+
+
+def _launch_plan():
+    return _dense_plan((64, 96, 128))
+
+
+def _launch(tmp_path, name, cap):
+    import os
+    import subprocess
+    import sys
+
+    launcher = tmp_path / "launch.py"
+    launcher.write_text(_LAUNCHER, encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, str(launcher), __file__, str(tmp_path), name, "none" if cap is None else repr(cap)],
+        capture_output=True, text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, timeout=600,
+    )
+    return result, tmp_path / name
+
+
+@pytest.mark.parametrize("cap", [None, 2 * CHUNK_BYTES / 2**30], ids=["uncapped", "capped"])
+def test_module_launched_as_main_in_a_subprocess_writes_the_same_output(tmp_path, monkeypatch, cap):
+    plan = _launch_plan()
+    reference = _command(tmp_path, monkeypatch, plan, "in_process.zarr")
+    result, launched = _launch(tmp_path, "launched.zarr", cap)
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]
+    assert _stored(launched) == _stored(reference) and _stored(reference)
+    if cap is not None:
+        log = result.stdout + result.stderr
+        assert "Predicted peak open chunks=0 " not in log and "'spill_writes': 0," not in log
+        assert "'schedule_fallback': False" in log
+
+
+def _second_module_copy():
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location("_tifxyz_second_copy", native.__file__)
+    copy = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = copy  # dataclasses need the module registered while it executes
+    try:
+        spec.loader.exec_module(copy)
+    finally:
+        del sys.modules[spec.name]
+    return copy
+
+
+def test_chunk_ids_from_a_second_module_copy_are_refused_before_any_work(tmp_path):
+    copy = _second_module_copy()
+    assert copy.ChunkId(0, 0, 0) != native.ChunkId(0, 0, 0)  # the failure mode itself
+    plan = _dense_plan((32, 64, 64))
+    foreign = plan._replace(target_chunks=frozenset(copy.ChunkId(c.z, c.y, c.x) for c in plan.target_chunks)) \
+        if hasattr(plan, "_replace") else dataclasses.replace(
+            plan, target_chunks=frozenset(copy.ChunkId(c.z, c.y, c.x) for c in plan.target_chunks))
+    output = np.zeros(plan.array_shape_zyx, np.uint8)
+    for cap in (None, 0.001):
+        args = SimpleNamespace(accumulator_max_gb=cap, accumulator_spill_dir=None, accumulator_eviction=None,
+                               output_zarr=tmp_path / "out.zarr")
+        with pytest.raises(chunk_spill.SpillError, match="loaded twice"):
+            chunk_spill.preflight(args, foreign)
+        with pytest.raises(chunk_spill.SpillError, match="loaded twice"):
+            chunk_spill.make_accumulator(args, foreign, output)
+    chunk_spill.check_same_module(plan)  # the normal case passes
+
+
+@pytest.mark.parametrize("cap", [None, 2 * CHUNK_BYTES / 2**30], ids=["uncapped", "capped"])
+def test_missing_contributions_fail_the_run(tmp_path, monkeypatch, cap):
+    plan = _dense_plan((64, 96, 128))
+    first = min(plan.contribution_counts)
+    counts = {**plan.contribution_counts, first: plan.contribution_counts[first] + 1}  # one never arrives
+    broken = dataclasses.replace(plan, contribution_counts=counts)
+    with pytest.raises(RuntimeError, match="1 of .* target chunks missing contributions"):
+        _command(tmp_path, monkeypatch, broken, "broken.zarr", cap=cap)
+    assert not (tmp_path / "broken.zarr.accum-spill").exists()
+
+
+@pytest.mark.parametrize("cap", [None, 2 * CHUNK_BYTES / 2**30], ids=["uncapped", "capped"])
+def test_all_zero_predictions_are_complete_not_missing(tmp_path, monkeypatch, cap):
+    plan = _dense_plan((64, 96, 128))
+    out = _command(tmp_path, monkeypatch, plan, "zero.zarr", cap=cap, zero=True)
+    level0 = ZarrReader.open(out / "0")[...]
+    assert level0.shape == plan.array_shape_zyx and not level0.any()
+
+
+@pytest.mark.parametrize("cls_cap", [None, 3], ids=["checked", "spilling"])
+def test_completion_is_tracked_from_contributions(tmp_path, cls_cap):
+    plan = _dense_plan((64, 96, 128))
+    kwargs = dict(output=np.zeros(plan.array_shape_zyx, np.uint8), target_chunks=set(plan.target_chunks),
+                  contribution_counts=plan.contribution_counts, chunk_shape_zyx=plan.chunk_shape_zyx)
+    if cls_cap is None:
+        accumulator = chunk_spill.CheckedChunkAccumulator3D(**kwargs)
+    else:
+        accumulator = chunk_spill.SpillingChunkAccumulator3D(
+            max_bytes=cls_cap * CHUNK_BYTES, spill_dir=tmp_path / "spill", **kwargs)
+    weights = np.ones(plan.patch_size_zyx, np.float32)
+    try:
+        for patch in plan.patches[:-1]:  # the last patch never arrives
+            accumulator.add_patch(patch_start_zyx=(patch.z0, patch.y0, patch.x0),
+                                  probabilities=np.zeros(plan.patch_size_zyx, np.float32), weights=weights)
+        accumulator.flush_remaining()
+        assert accumulator.incomplete_chunks
+        with pytest.raises(RuntimeError, match="missing contributions"):
+            accumulator.check_complete()
+    finally:
+        getattr(accumulator, "close", lambda: None)()

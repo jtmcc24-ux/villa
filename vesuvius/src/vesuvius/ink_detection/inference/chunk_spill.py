@@ -156,6 +156,63 @@ class NextUseSchedule:
         return int(values[position]) if position < len(values) else self.NEVER
 
 
+def check_same_module(plan) -> None:
+    """Fail fast if the plan's chunk ids come from another copy of ``infer_full3d_tifxyz``.
+
+    ``ChunkId`` is a dataclass, so ids from two copies of the module never compare
+    equal: the accumulator would skip every contribution and write nothing. That
+    happens if the module is loaded twice, e.g. as ``__main__`` and by import.
+    """
+
+    chunk = next(iter(plan.target_chunks), None)
+    if chunk is not None and type(chunk) is not native.ChunkId:
+        raise SpillError(
+            f"The plan's chunk ids come from module {type(chunk).__module__!r}, the accumulator's "
+            f"from {native.ChunkId.__module__!r}: infer_full3d_tifxyz is loaded twice, so no "
+            "prediction would be written. Run it with 'python -m "
+            "vesuvius.ink_detection.inference.infer_full3d_tifxyz' or call its main()."
+        )
+
+
+class CheckedChunkAccumulator3D(native.ChunkAccumulator3D):
+    """``ChunkAccumulator3D`` that records which chunks received all planned contributions.
+
+    A chunk is complete when ``add_patch`` flushes it after its last planned
+    contribution. ``flush_remaining`` only flushes chunks that are still missing
+    contributions. Completeness depends on contribution counts, not on the
+    predicted values, so all-zero predictions are complete.
+    """
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.completed_chunks: set = set()
+        self.incomplete_chunks: set = set()
+        self._adding = False
+
+    def add_patch(self, **kwargs) -> None:
+        self._adding = True
+        try:
+            super().add_patch(**kwargs)
+        finally:
+            self._adding = False
+
+    def _flush(self, chunk) -> None:
+        super()._flush(chunk)
+        (self.completed_chunks if self._adding else self.incomplete_chunks).add(chunk)
+
+    def check_complete(self) -> None:
+        """Raise unless every target chunk received all its planned contributions."""
+
+        missing = self.target_chunks - self.completed_chunks
+        if missing:
+            example = min(missing)
+            raise RuntimeError(
+                f"Native inference finished with {len(missing)} of {len(self.target_chunks)} target "
+                f"chunks missing contributions ({len(self.incomplete_chunks)} flushed incomplete), "
+                f"e.g. chunk {(example.z, example.y, example.x)}; the output is incomplete."
+            )
+
+
 @dataclass(frozen=True)
 class SpillPreflight:
     spill_dir: Path
@@ -179,6 +236,7 @@ def preflight(args, plan, *, order=None, remove_stale: bool = False) -> SpillPre
     Returns None when ``--accumulator-max-gb`` is not set (no cap, no spill).
     """
 
+    check_same_module(plan)
     max_gb = getattr(args, "accumulator_max_gb", None)
     if max_gb is None:
         return None
@@ -212,7 +270,7 @@ def preflight(args, plan, *, order=None, remove_stale: bool = False) -> SpillPre
     return SpillPreflight(spill_dir, max_bytes, peak_chunks, peak_bytes, bound, free)
 
 
-class SpillingChunkAccumulator3D(native.ChunkAccumulator3D):
+class SpillingChunkAccumulator3D(CheckedChunkAccumulator3D):
     """``ChunkAccumulator3D`` with at most ``max_bytes`` of chunk buffers in RAM."""
 
     def __init__(
@@ -360,7 +418,9 @@ class SpillingChunkAccumulator3D(native.ChunkAccumulator3D):
         self._resident_bytes -= nbytes
 
     def flush_remaining(self) -> None:
-        for chunk in sorted(self._spilled):
+        # Only incomplete chunks remain here. Loading one may spill another, so loop until none is on disk.
+        while self._spilled:
+            chunk = min(self._spilled)
             self._buffers(chunk)
             self._flush(chunk)
         super().flush_remaining()
@@ -394,6 +454,7 @@ def make_accumulator(args, plan, output, *, schedule_starts=None):
     falls back to least-recently-used, with identical output.
     """
 
+    check_same_module(plan)
     kwargs = dict(
         output=output,
         target_chunks=set(plan.target_chunks),
@@ -402,7 +463,7 @@ def make_accumulator(args, plan, output, *, schedule_starts=None):
     )
     max_gb = getattr(args, "accumulator_max_gb", None)
     if max_gb is None:
-        return native.ChunkAccumulator3D(**kwargs)
+        return CheckedChunkAccumulator3D(**kwargs)
     # Default: next-use, since the run knows its patch order; 'lru' only if asked for.
     eviction = getattr(args, "accumulator_eviction", None) or "next-use"
     schedule = None
