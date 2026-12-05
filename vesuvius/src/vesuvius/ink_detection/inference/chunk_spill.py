@@ -22,19 +22,33 @@ Safety:
 - spill files are written to a temporary name and renamed, and each carries a
   CRC-32 checked on reload; a missing, short or corrupted file raises
   ``SpillError`` instead of producing output;
-- the spill directory must not exist when a run starts (a leftover from an
-  interrupted run is refused, or removed together with the output under
-  ``--overwrite``), and it is deleted when the run ends, normally or not;
-- before inference, ``preflight`` checks free space against an upper bound of
-  the spill size, and every write re-checks free space.
+- the spill directory must not exist when a run starts. A run creates it,
+  holds an exclusive OS lock on a lock file in it for its whole lifetime and
+  writes an ownership marker with a random run token. When the run ends,
+  normally or not, it deletes only the files it created, then the directory
+  if nothing else is in it;
+- a leftover directory is refused. With ``--overwrite`` it is removed only if
+  it is provably a stale spill directory: a real directory (not a link,
+  junction or filesystem root) holding nothing but a well-formed marker, the
+  lock file and spill files, whose lock no live run holds. Nothing is ever
+  removed recursively, and a directory that is, or contains, the output, the
+  input volume, the segment or the checkpoint is refused as a spill directory;
+- before inference, ``preflight`` rejects caps that cannot be honoured and
+  checks free space against an upper bound of the spill size, and every write
+  re-checks free space.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import os
+import re
 import shutil
+import socket
+import stat
 import time
+import uuid
 import zlib
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -48,7 +62,24 @@ LOGGER = logging.getLogger("vesuvius.ink_detection.inference.chunk_spill")
 GIB = 2**30
 # Free space kept on the spill drive beyond the predicted spill size.
 SPILL_FREE_RESERVE_BYTES = 1 * GIB
+# Disk allowance per spill file for allocation granularity and file-system metadata.
+SPILL_FILE_OVERHEAD_BYTES = 2**20
+# The smallest cap, in buffers of the largest target chunk. A chunk is the unit
+# of residency, so a cap below one chunk cannot be honoured at all; at exactly
+# one, the chunk receiving a contribution is the only one held, so every other
+# chunk a patch touches is written out and read back for each contribution.
+# Two is the smallest cap that is honoured and holds more than the chunk being
+# updated. It is a floor, not a recommendation.
+MIN_CAP_CHUNKS = 2
+# Largest accepted cap in bytes (beyond any real machine; keeps byte counts exact).
+MAX_CAP_BYTES = 2**62
 MARKER = "ACCUMULATOR_SPILL_IN_PROGRESS"
+LOCK = "ACCUMULATOR_SPILL.lock"
+MARKER_FORMAT = "vesuvius accumulator spill directory v2"
+MAX_MARKER_BYTES = 4096
+_SPILL_FILE = re.compile(r"^[0-9]+_[0-9]+_[0-9]+\.(?:f32|tmp)$")
+_TOKEN = re.compile(r"^[0-9a-f]{32}$")
+_MARKER_KEYS = ("token", "pid", "host", "created")
 
 
 class SpillError(RuntimeError):
@@ -223,37 +254,308 @@ class SpillPreflight:
     free_bytes: int
 
 
-def _existing_parent(path: Path) -> Path:
-    path = path.resolve()
-    while not path.exists():
-        path = path.parent
-    return path
+def _is_link_or_junction(path: Path) -> bool:
+    """True for a symbolic link, a Windows junction or any other reparse point."""
+
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None and isjunction(path):
+        return True
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(getattr(info, "st_file_attributes", 0) & reparse)
+
+
+def _absolute(path) -> Path:
+    return Path(os.path.abspath(os.fspath(path)))
+
+
+def _is_filesystem_root(path) -> bool:
+    absolute = _absolute(path)
+    return absolute.parent == absolute
+
+
+def _within(child: Path, parent: Path) -> bool:
+    """True if ``child`` is ``parent`` or lies inside it (case-insensitive where the OS is)."""
+
+    child_text = os.path.normcase(str(child)).rstrip("\\/")
+    parent_text = os.path.normcase(str(parent)).rstrip("\\/")
+    return child_text == parent_text or child_text.startswith(parent_text + os.sep)
+
+
+def _existing_parent(path) -> Path:
+    """The nearest existing directory on ``path``; SpillError if even its root is missing."""
+
+    current = _absolute(path)
+    while True:
+        try:
+            if current.is_dir():
+                return current
+        except OSError:
+            pass
+        if current.parent == current:
+            raise SpillError(
+                f"No existing directory on the accumulator spill path {path}: its drive or share "
+                "is not available. Choose another --accumulator-spill-dir."
+            )
+        current = current.parent
+
+
+def cap_bytes(args) -> int | None:
+    """``--accumulator-max-gb`` in bytes, or None without a cap; SpillError if unusable."""
+
+    max_gb = getattr(args, "accumulator_max_gb", None)
+    if max_gb is None:
+        return None
+    value = float(max_gb)
+    nbytes = value * GIB
+    if not math.isfinite(value) or not math.isfinite(nbytes) or nbytes > MAX_CAP_BYTES or int(nbytes) < 1:
+        raise SpillError(
+            f"--accumulator-max-gb must be a positive finite size of at least one byte, got {max_gb!r}"
+        )
+    return int(nbytes)
+
+
+def _largest_chunk_nbytes(plan) -> int:
+    return max(
+        (_chunk_nbytes(chunk, plan.chunk_shape_zyx, plan.array_shape_zyx) for chunk in plan.target_chunks),
+        default=0,
+    )
+
+
+def validated_cap_bytes(args, plan) -> int | None:
+    """The cap in bytes, refused if it cannot be honoured for this plan's chunks."""
+
+    max_bytes = cap_bytes(args)
+    if max_bytes is None:
+        return None
+    largest = _largest_chunk_nbytes(plan)
+    minimum = MIN_CAP_CHUNKS * largest
+    if max_bytes < minimum:
+        raise SpillError(
+            f"--accumulator-max-gb {args.accumulator_max_gb} is below the minimum of "
+            f"{minimum / GIB:.6g} GiB for this plan: {MIN_CAP_CHUNKS} chunks of {largest:,} bytes of "
+            "float32 buffers each (a whole chunk is the unit held in RAM)."
+        )
+    return max_bytes
+
+
+def _check_spill_location(spill_dir: Path, args, plan) -> None:
+    """Refuse spill directories that are a root or would hold the run's inputs or output."""
+
+    spill = _absolute(spill_dir)
+    if _is_filesystem_root(spill):
+        raise SpillError(f"The accumulator spill directory {spill_dir} is a filesystem root")
+    protected = [
+        ("output", getattr(args, "output_zarr", None), True),
+        ("checkpoint", getattr(args, "checkpoint", None), False),
+        ("segment", getattr(args, "tifxyz_dir", None), False),
+    ]
+    volume = getattr(plan, "volume_path", None)
+    if volume is not None and not native.is_url_like(volume):
+        protected.append(("input volume", volume, True))
+    for name, path, is_store in protected:
+        if path is None:
+            continue
+        target = _absolute(path)
+        if _within(target, spill):
+            raise SpillError(
+                f"The accumulator spill directory {spill_dir} is or contains the {name} {path}; "
+                "choose a separate --accumulator-spill-dir."
+            )
+        if is_store and _within(spill, target):
+            raise SpillError(
+                f"The accumulator spill directory {spill_dir} lies inside the {name} {path}; "
+                "choose a separate --accumulator-spill-dir."
+            )
+
+
+def _marker_text(token: str) -> str:
+    return (
+        f"{MARKER_FORMAT}\ntoken {token}\npid {os.getpid()}\nhost {socket.gethostname()}\n"
+        f"created {time.strftime('%Y-%m-%dT%H:%M:%S%z')}\n"
+    )
+
+
+def _marker_token(path: Path) -> str | None:
+    """The run token of a well-formed marker file, else None (unrecognised or ambiguous)."""
+
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_MARKER_BYTES:
+            return None
+        lines = path.read_bytes().decode("utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not lines or lines[0] != MARKER_FORMAT:
+        return None
+    fields: dict[str, str] = {}
+    for line in lines[1:]:
+        key, _, value = line.partition(" ")
+        if key not in _MARKER_KEYS or key in fields or not value:
+            return None
+        fields[key] = value
+    if set(fields) != set(_MARKER_KEYS) or not _TOKEN.match(fields["token"]):
+        return None
+    return fields["token"]
+
+
+class _RunLock:
+    """Exclusive OS lock on a spill directory's lock file, held for a whole run.
+
+    The operating system releases it when the process ends, however it ends,
+    so a held lock means a live run owns the directory. No process ids are
+    compared, so a reused process id cannot make a live directory look stale.
+    """
+
+    def __init__(self, path: Path, *, create: bool) -> None:
+        flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | (os.O_CREAT | os.O_EXCL if create else 0)
+        self._fd = os.open(path, flags, 0o600)
+        try:
+            os.lseek(self._fd, 0, os.SEEK_SET)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(self._fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(self._fd)
+            self._fd = None
+            raise
+
+    def release(self) -> None:
+        if self._fd is None:
+            return
+        try:
+            os.lseek(self._fd, 0, os.SEEK_SET)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+        except OSError:
+            pass  # closing the descriptor releases the lock anyway
+        finally:
+            os.close(self._fd)
+            self._fd = None
+
+
+def _stale_spill_files(spill_dir: Path) -> tuple[Path, ...]:
+    """Spill files of a provably stale-or-ours spill directory; SpillError otherwise."""
+
+    def refuse(reason: str):
+        raise SpillError(
+            f"{spill_dir} does not look like an accumulator spill directory ({reason}), so it was "
+            "left untouched. Remove it yourself if you are sure it holds nothing you need, or "
+            "choose another --accumulator-spill-dir."
+        )
+
+    try:
+        if _is_link_or_junction(spill_dir):
+            refuse("it is a symbolic link, junction or other reparse point")
+        if not spill_dir.is_dir():
+            refuse("it is not a directory")
+        if _is_filesystem_root(spill_dir):
+            refuse("it is a filesystem root")
+        files, names = [], set()
+        with os.scandir(spill_dir) as entries:
+            for entry in entries:
+                if entry.is_symlink() or _is_link_or_junction(Path(entry.path)) or not entry.is_file(
+                    follow_symlinks=False
+                ):
+                    refuse(f"unexpected entry {entry.name!r}")
+                if entry.name in (MARKER, LOCK):
+                    names.add(entry.name)
+                elif _SPILL_FILE.match(entry.name):
+                    files.append(Path(entry.path))
+                else:
+                    refuse(f"unexpected entry {entry.name!r}")
+        if MARKER not in names:
+            refuse("no ownership marker")
+        if LOCK not in names:
+            refuse("no lock file")
+        if _marker_token(spill_dir / MARKER) is None:
+            refuse("unrecognised or malformed ownership marker")
+    except OSError as exc:
+        raise SpillError(f"Cannot establish that {spill_dir} is a stale accumulator spill directory: {exc}") from exc
+    return tuple(files)
+
+
+def remove_stale_spill_dir(spill_dir: Path) -> None:
+    """Remove a provably stale spill directory file by file; SpillError and no change otherwise."""
+
+    spill_dir = Path(spill_dir)
+    _stale_spill_files(spill_dir)
+    try:
+        lock = _RunLock(spill_dir / LOCK, create=False)
+    except OSError as exc:
+        raise SpillError(
+            f"Accumulator spill directory {spill_dir} is in use by a running accumulator (or its lock "
+            "cannot be taken), so it was left untouched."
+        ) from exc
+    try:
+        files = _stale_spill_files(spill_dir)  # again, under the lock
+        LOGGER.warning("Removing stale accumulator spill directory %s (--overwrite)", spill_dir)
+        for path in files:
+            path.unlink()
+        (spill_dir / MARKER).unlink()
+    except OSError as exc:
+        raise SpillError(f"Could not remove stale accumulator spill directory {spill_dir}: {exc}") from exc
+    finally:
+        lock.release()
+    try:
+        (spill_dir / LOCK).unlink()
+        spill_dir.rmdir()
+    except OSError as exc:
+        raise SpillError(
+            f"Could not finish removing stale accumulator spill directory {spill_dir} ({exc}); "
+            "something else may have written to it."
+        ) from exc
 
 
 def preflight(args, plan, *, order=None, remove_stale: bool = False) -> SpillPreflight | None:
-    """Check the spill directory and free space before any output is created.
+    """Check the cap, the spill directory and free space before any output is created.
 
     Returns None when ``--accumulator-max-gb`` is not set (no cap, no spill).
     """
 
     check_same_module(plan)
-    max_gb = getattr(args, "accumulator_max_gb", None)
-    if max_gb is None:
+    max_bytes = validated_cap_bytes(args, plan)
+    if max_bytes is None:
         return None
-    max_bytes = int(float(max_gb) * GIB)
     spill_dir = spill_dir_for(args)
-    if spill_dir.exists():
+    _check_spill_location(spill_dir, args, plan)
+    if os.path.lexists(spill_dir):
         if not remove_stale:
             raise SpillError(
                 f"Accumulator spill directory {spill_dir} already exists (left by an interrupted run?). "
-                "Remove it, or rerun with --overwrite to replace the output and this directory."
+                "Remove it, or rerun with --overwrite to replace the output and remove this directory "
+                "if it is a stale accumulator spill directory."
             )
-        LOGGER.warning("Removing stale accumulator spill directory %s (--overwrite)", spill_dir)
-        shutil.rmtree(spill_dir)
+        remove_stale_spill_dir(spill_dir)
     peak_chunks, peak_bytes = predict_open_chunk_peak(plan, order)
-    # Everything open beyond the RAM cap may be on disk at once.
+    # Everything open beyond the RAM cap may be on disk at once. Whole-chunk
+    # residency can leave up to one chunk of the cap unused at the peak, and a
+    # spilled chunk's file still exists while room is made to read it back, so
+    # allow two more chunks, plus per-file allocation and metadata overhead.
+    # Temporary names are renamed onto their final name, so they add nothing.
     bound = max(0, peak_bytes - max_bytes)
-    free = shutil.disk_usage(_existing_parent(spill_dir)).free
+    if bound:
+        bound += 2 * _largest_chunk_nbytes(plan) + (peak_chunks + 2) * SPILL_FILE_OVERHEAD_BYTES
+    try:
+        free = shutil.disk_usage(_existing_parent(spill_dir)).free
+    except OSError as exc:
+        raise SpillError(f"Cannot check free space for accumulator spill in {spill_dir}: {exc}") from exc
     LOGGER.info(
         "Accumulator cap %.2f GiB (float32 chunk buffers only; not model, activations, batches or "
         "OS file cache). Predicted peak open chunks=%d (%.2f GiB, upper bound); spill up to %.2f GiB "
@@ -300,12 +602,22 @@ class SpillingChunkAccumulator3D(CheckedChunkAccumulator3D):
             "schedule_bytes": 0 if self._schedule is None else self._schedule.nbytes,
             "schedule_seconds": 0.0 if self._schedule is None else self._schedule.build_seconds,
         }
+        self._token = uuid.uuid4().hex
+        self._owned: set[str] = set()  # names of spill files this run created and has not removed
+        self._lock: _RunLock | None = None
+        self._closed = True  # nothing to clean up until the directory is ours
         try:
             self.spill_dir.mkdir(parents=True, exist_ok=False)
         except FileExistsError:
             raise SpillError(f"Accumulator spill directory {self.spill_dir} already exists") from None
-        (self.spill_dir / MARKER).write_text(f"pid {os.getpid()}\n", encoding="utf-8")
         self._closed = False
+        try:
+            self._lock = _RunLock(self.spill_dir / LOCK, create=True)
+            with open(self.spill_dir / MARKER, "x", encoding="utf-8") as handle:
+                handle.write(_marker_text(self._token))
+        except BaseException:
+            self.close()
+            raise
 
     # --- residency -------------------------------------------------------
     def _path(self, chunk) -> Path:
@@ -361,10 +673,13 @@ class SpillingChunkAccumulator3D(CheckedChunkAccumulator3D):
         crc = zlib.crc32(np.ascontiguousarray(weight).view(np.uint8), crc)
         path = self._path(chunk)
         tmp = path.with_suffix(".tmp")
+        self._owned.add(tmp.name)
         with open(tmp, "wb") as handle:
             handle.write(np.ascontiguousarray(probability).view(np.uint8))
             handle.write(np.ascontiguousarray(weight).view(np.uint8))
+        self._owned.add(path.name)
         os.replace(tmp, path)
+        self._owned.discard(tmp.name)
         self.stats["write_seconds"] += time.perf_counter() - start
         self._spilled[chunk] = (nbytes, crc)
         self._resident_bytes -= nbytes
@@ -385,6 +700,7 @@ class SpillingChunkAccumulator3D(CheckedChunkAccumulator3D):
         if raw.size != nbytes or zlib.crc32(raw) != crc:
             raise SpillError(f"Accumulator spill file {path} is truncated or corrupted")
         path.unlink()
+        self._owned.discard(path.name)
         self.stats["read_seconds"] += time.perf_counter() - start
         starts, stops = self._bounds(chunk)
         shape = tuple(stops[axis] - starts[axis] for axis in range(3))
@@ -428,16 +744,49 @@ class SpillingChunkAccumulator3D(CheckedChunkAccumulator3D):
             raise SpillError("Accumulator finished with unflushed chunks")
 
     def close(self) -> None:
-        """Delete the spill directory (also after errors and interruptions)."""
+        """Delete this run's files and its spill directory (also after errors and interruptions).
+
+        Only files this run created are deleted, never recursively; the
+        directory itself is removed only if nothing else is left in it.
+        """
 
         if self._closed:
             return
         self._closed = True
         self.buffers.clear()
         self._spilled.clear()
-        shutil.rmtree(self.spill_dir, ignore_errors=True)
-        if self.spill_dir.exists():
-            LOGGER.warning("Could not remove accumulator spill directory %s", self.spill_dir)
+        directory = self.spill_dir
+        try:
+            if _is_link_or_junction(directory) or not directory.is_dir():
+                LOGGER.warning(
+                    "Accumulator spill directory %s was replaced during the run; left untouched", directory
+                )
+                return
+            for name in sorted(self._owned):
+                try:
+                    (directory / name).unlink(missing_ok=True)
+                except OSError as exc:
+                    LOGGER.warning("Could not remove accumulator spill file %s: %s", directory / name, exc)
+            self._owned.clear()
+            if self._lock is None:
+                directory.rmdir()  # created by this run but never locked: removed only if empty
+                return
+            if _marker_token(directory / MARKER) != self._token:
+                if (directory / MARKER).exists():
+                    LOGGER.warning(
+                        "Accumulator spill directory %s carries another run's marker; left in place", directory
+                    )
+                    return
+            else:
+                (directory / MARKER).unlink()
+            self._lock.release()
+            (directory / LOCK).unlink(missing_ok=True)
+            directory.rmdir()
+        except OSError as exc:
+            LOGGER.warning("Could not remove accumulator spill directory %s: %s", directory, exc)
+        finally:
+            if self._lock is not None:
+                self._lock.release()
 
     def summary(self) -> dict:
         return {**self.stats, "max_bytes": self.max_bytes}
@@ -455,14 +804,14 @@ def make_accumulator(args, plan, output, *, schedule_starts=None):
     """
 
     check_same_module(plan)
+    max_bytes = validated_cap_bytes(args, plan)
     kwargs = dict(
         output=output,
         target_chunks=set(plan.target_chunks),
         contribution_counts=plan.contribution_counts,
         chunk_shape_zyx=plan.chunk_shape_zyx,
     )
-    max_gb = getattr(args, "accumulator_max_gb", None)
-    if max_gb is None:
+    if max_bytes is None:
         return CheckedChunkAccumulator3D(**kwargs)
     # Default: next-use, since the run knows its patch order; 'lru' only if asked for.
     eviction = getattr(args, "accumulator_eviction", None) or "next-use"
@@ -479,6 +828,6 @@ def make_accumulator(args, plan, output, *, schedule_starts=None):
             schedule.contributions, schedule.nbytes / 2**20, schedule.build_seconds,
         )
     return SpillingChunkAccumulator3D(
-        max_bytes=int(float(max_gb) * GIB), spill_dir=spill_dir_for(args), eviction=eviction,
+        max_bytes=max_bytes, spill_dir=spill_dir_for(args), eviction=eviction,
         schedule=schedule, **kwargs,
     )

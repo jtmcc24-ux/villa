@@ -5,6 +5,8 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -222,18 +224,29 @@ def test_existing_spill_directory_is_refused(tmp_path):
 
 def test_preflight_checks_stale_directories_and_free_space(tmp_path, monkeypatch, caplog):
     plan = _dense_plan((64, 96, 128))
-    args = SimpleNamespace(output_zarr=tmp_path / "out.zarr", accumulator_max_gb=CHUNK_BYTES / 2**30,
+    cap = 2 * CHUNK_BYTES
+    args = SimpleNamespace(output_zarr=tmp_path / "out.zarr", accumulator_max_gb=cap / 2**30,
                            accumulator_spill_dir=None)
     assert chunk_spill.preflight(SimpleNamespace(accumulator_max_gb=None), plan) is None
     caplog.set_level(logging.INFO)
     result = chunk_spill.preflight(args, plan)
     assert result.spill_dir == tmp_path / "out.zarr.accum-spill"
-    assert result.spill_bound_bytes == result.predicted_peak_bytes - CHUNK_BYTES
+    # Beyond the cap, plus two chunks of granularity and per-file overhead.
+    assert result.spill_bound_bytes == (
+        result.predicted_peak_bytes - cap + 2 * CHUNK_BYTES
+        + (result.predicted_peak_chunks + 2) * chunk_spill.SPILL_FILE_OVERHEAD_BYTES
+    )
     assert "not model, activations" in caplog.text
     stale = tmp_path / "out.zarr.accum-spill"
     stale.mkdir()
     with pytest.raises(chunk_spill.SpillError, match="already exists"):
         chunk_spill.preflight(args, plan)
+    with pytest.raises(chunk_spill.SpillError, match="does not look like"):
+        chunk_spill.preflight(args, plan, remove_stale=True)  # an empty unmarked folder is not ours
+    assert stale.is_dir()
+    stale.rmdir()
+    _abandoned_spill_dir(stale, plan)
+    assert any(stale.glob("*.f32"))
     chunk_spill.preflight(args, plan, remove_stale=True)
     assert not stale.exists()
     real = chunk_spill.shutil.disk_usage
@@ -248,7 +261,8 @@ def test_cli_options():
     assert args.accumulator_max_gb is None and args.accumulator_spill_dir is None
     args = native.parse_args([*common, "--accumulator-max-gb", "2.5", "--accumulator-spill-dir", "D:/s"])
     assert args.accumulator_max_gb == 2.5
-    for bad in (["--accumulator-max-gb", "0"], ["--accumulator-spill-dir", "x"]):
+    for bad in (["--accumulator-max-gb", "0"], ["--accumulator-max-gb", "-1"], ["--accumulator-max-gb", "inf"],
+                ["--accumulator-max-gb", "-inf"], ["--accumulator-max-gb", "nan"], ["--accumulator-spill-dir", "x"]):
         with pytest.raises(SystemExit):
             native.parse_args([*common, *bad])
 
@@ -594,3 +608,323 @@ def test_completion_is_tracked_from_contributions(tmp_path, cls_cap):
             accumulator.check_complete()
     finally:
         getattr(accumulator, "close", lambda: None)()
+
+
+# --- spill directory ownership (Phase 8B) ----------------------------------------
+# Every test below works only inside pytest's tmp_path.
+
+
+def _abandoned_spill_dir(path, plan):
+    """What a killed run leaves: marker, lock file and spill files, with the lock released."""
+
+    accumulator = chunk_spill.SpillingChunkAccumulator3D(
+        output=np.zeros(plan.array_shape_zyx, np.uint8), target_chunks=set(plan.target_chunks),
+        contribution_counts=plan.contribution_counts, chunk_shape_zyx=plan.chunk_shape_zyx,
+        max_bytes=CHUNK_BYTES, spill_dir=path,
+    )
+    weights = np.ones(plan.patch_size_zyx, np.float32)
+    for patch in plan.patches:
+        accumulator.add_patch(patch_start_zyx=(patch.z0, patch.y0, patch.x0),
+                              probabilities=np.full(plan.patch_size_zyx, 0.5, np.float32), weights=weights)
+        if accumulator.stats["spill_writes"] >= 3:
+            break
+    accumulator._lock.release()  # the operating system releases it when a process dies
+    accumulator._closed = True  # and a killed process never cleans up
+    return path
+
+
+def _snapshot(root):
+    def content(path):
+        if not path.is_file():
+            return None
+        if path.name == chunk_spill.LOCK:  # a held lock cannot be read on Windows; it is empty
+            return path.stat().st_size
+        return path.read_bytes()
+
+    return {p.relative_to(root).as_posix(): content(p) for p in sorted(root.rglob("*"))}
+
+
+def _args(tmp_path, spill_dir, **extra):
+    return SimpleNamespace(output_zarr=tmp_path / "out.zarr", accumulator_max_gb=0.001,
+                           accumulator_spill_dir=spill_dir, **extra)
+
+
+def _corrupt_marker(text):
+    return lambda d: (d / chunk_spill.MARKER).write_text(text, encoding="utf-8")
+
+
+@pytest.mark.parametrize("make", [
+    pytest.param(lambda d: (d.mkdir(), (d / "photo.jpg").write_bytes(b"x"), (d / "sub").mkdir(),
+                            (d / "sub" / "notes.txt").write_text("keep")), id="unrelated-folder"),
+    pytest.param(lambda d: (d / "photo.jpg").write_bytes(b"x"), id="marker-plus-foreign-file"),
+    pytest.param(lambda d: (d / "sub").mkdir(), id="marker-plus-subfolder"),
+    pytest.param(lambda d: (d / "1_2_3.f32" / "x").parent.mkdir(), id="folder-named-like-a-spill-file"),
+    pytest.param(lambda d: (d / chunk_spill.LOCK).unlink(), id="no-lock-file"),
+    pytest.param(lambda d: (d / chunk_spill.MARKER).unlink(), id="no-marker"),
+    pytest.param(_corrupt_marker("pid 1234\n"), id="old-or-foreign-marker"),
+    pytest.param(_corrupt_marker(chunk_spill.MARKER_FORMAT + "\ntoken abc\npid 1\nhost h\ncreated t\n"),
+                 id="malformed-token"),
+    pytest.param(_corrupt_marker(chunk_spill.MARKER_FORMAT + "\ntoken " + "a" * 32 + "\ntoken " + "b" * 32
+                                 + "\npid 1\nhost h\ncreated t\n"), id="ambiguous-duplicate-token"),
+    pytest.param(_corrupt_marker(chunk_spill.MARKER_FORMAT + "\n" + "x" * 5000), id="oversized-marker"),
+])
+def test_overwrite_never_removes_a_folder_it_cannot_prove_is_a_stale_spill_dir(tmp_path, make):
+    plan = _dense_plan((32, 64, 64))
+    spill = tmp_path / "spill"
+    try:
+        make(spill)  # the unrelated-folder case builds the folder itself
+    except FileNotFoundError:
+        _abandoned_spill_dir(spill, plan)
+        make(spill)
+    before = _snapshot(spill)
+    with pytest.raises(chunk_spill.SpillError):
+        chunk_spill.preflight(_args(tmp_path, spill), plan, remove_stale=True)
+    assert _snapshot(spill) == before
+
+
+def test_a_live_runs_spill_dir_is_never_removed_even_with_overwrite(tmp_path):
+    plan = _dense_plan((32, 64, 64))
+    spill = tmp_path / "spill"
+    live = chunk_spill.SpillingChunkAccumulator3D(
+        output=np.zeros(plan.array_shape_zyx, np.uint8), target_chunks=set(plan.target_chunks),
+        contribution_counts=plan.contribution_counts, chunk_shape_zyx=plan.chunk_shape_zyx,
+        max_bytes=CHUNK_BYTES, spill_dir=spill,
+    )
+    try:
+        before = _snapshot(spill)
+        with pytest.raises(chunk_spill.SpillError, match="in use"):
+            chunk_spill.preflight(_args(tmp_path, spill), plan, remove_stale=True)
+        assert _snapshot(spill) == before
+    finally:
+        live.close()
+    assert not spill.exists()
+
+
+def test_close_removes_only_this_runs_files(tmp_path, caplog):
+    plan = _dense_plan((32, 64, 64))
+    spill = tmp_path / "spill"
+    out = np.zeros(plan.array_shape_zyx, np.uint8)
+    accumulator = chunk_spill.SpillingChunkAccumulator3D(
+        output=out, target_chunks=set(plan.target_chunks), contribution_counts=plan.contribution_counts,
+        chunk_shape_zyx=plan.chunk_shape_zyx, max_bytes=CHUNK_BYTES, spill_dir=spill,
+    )
+    weights = np.ones(plan.patch_size_zyx, np.float32)
+    for patch in plan.patches[:6]:
+        accumulator.add_patch(patch_start_zyx=(patch.z0, patch.y0, patch.x0),
+                              probabilities=np.full(plan.patch_size_zyx, 0.5, np.float32), weights=weights)
+    assert any(spill.glob("*.f32"))
+    (spill / "added_by_someone_else.txt").write_text("keep me")
+    (spill / "9_9_9.f32").write_bytes(b"not written by this run")
+    accumulator.close()
+    assert sorted(p.name for p in spill.iterdir()) == ["9_9_9.f32", "added_by_someone_else.txt"]
+    assert (spill / "added_by_someone_else.txt").read_text() == "keep me"
+
+
+def test_close_keeps_a_folder_whose_marker_belongs_to_another_run(tmp_path):
+    plan = _dense_plan((32, 64, 64))
+    spill = tmp_path / "spill"
+    accumulator = chunk_spill.SpillingChunkAccumulator3D(
+        output=np.zeros(plan.array_shape_zyx, np.uint8), target_chunks=set(plan.target_chunks),
+        contribution_counts=plan.contribution_counts, chunk_shape_zyx=plan.chunk_shape_zyx,
+        max_bytes=CHUNK_BYTES, spill_dir=spill,
+    )
+    other = chunk_spill.MARKER_FORMAT + "\ntoken " + "c" * 32 + "\npid 1\nhost h\ncreated t\n"
+    (spill / chunk_spill.MARKER).write_text(other, encoding="utf-8")
+    accumulator.close()
+    assert (spill / chunk_spill.MARKER).read_text(encoding="utf-8") == other
+
+
+@pytest.mark.parametrize("where", ["output-parent", "output", "inside-output", "checkpoint-parent", "segment",
+                                   "inside-input-volume", "input-volume-parent"])
+def test_spill_dirs_overlapping_inputs_or_output_are_refused(tmp_path, where):
+    plan = dataclasses.replace(_dense_plan((32, 64, 64)), volume_path=str(tmp_path / "in" / "volume.zarr"))
+    data = tmp_path / "data"
+    spill = {
+        "output-parent": data, "output": data / "out.zarr", "inside-output": data / "out.zarr" / "s",
+        "checkpoint-parent": tmp_path / "models", "segment": tmp_path / "seg",
+        "inside-input-volume": tmp_path / "in" / "volume.zarr" / "s", "input-volume-parent": tmp_path / "in",
+    }[where]
+    args = SimpleNamespace(output_zarr=data / "out.zarr", accumulator_max_gb=0.001, accumulator_spill_dir=spill,
+                           checkpoint=tmp_path / "models" / "m.pth", tifxyz_dir=tmp_path / "seg")
+    for directory in (data, tmp_path / "models", tmp_path / "seg", tmp_path / "in" / "volume.zarr"):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "keep.txt").write_text("keep")
+    before = _snapshot(tmp_path)
+    for remove_stale in (False, True):
+        with pytest.raises(chunk_spill.SpillError, match="contains|inside"):
+            chunk_spill.preflight(args, plan, remove_stale=remove_stale)
+    assert _snapshot(tmp_path) == before
+
+
+def test_a_spill_dir_inside_the_segment_folder_is_allowed(tmp_path):
+    plan = _dense_plan((32, 64, 64))
+    args = SimpleNamespace(output_zarr=tmp_path / "seg" / "ink.zarr", accumulator_max_gb=0.001,
+                           accumulator_spill_dir=None, tifxyz_dir=tmp_path / "seg")
+    assert chunk_spill.preflight(args, plan).spill_dir == tmp_path / "seg" / "ink.zarr.accum-spill"
+
+
+def test_a_filesystem_root_is_refused_without_touching_anything(tmp_path, monkeypatch):
+    plan = _dense_plan((32, 64, 64))
+    root = Path(tmp_path.anchor)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("nothing may be deleted")
+
+    monkeypatch.setattr(chunk_spill.os, "unlink", forbidden)
+    monkeypatch.setattr(chunk_spill.os, "rmdir", forbidden)
+    monkeypatch.setattr(Path, "unlink", forbidden)
+    monkeypatch.setattr(Path, "rmdir", forbidden)
+    for remove_stale in (False, True):
+        with pytest.raises(chunk_spill.SpillError, match="filesystem root"):
+            chunk_spill.preflight(_args(tmp_path, root), plan, remove_stale=remove_stale)
+    with pytest.raises(chunk_spill.SpillError):
+        chunk_spill.remove_stale_spill_dir(root)
+
+
+def _make_link(link, target, kind):
+    import subprocess
+    import sys
+
+    if kind == "symlink":
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"cannot create a directory symlink here: {exc}")
+    else:
+        if sys.platform != "win32":
+            pytest.skip("junctions are Windows-only")
+        result = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+        if result.returncode != 0:
+            pytest.skip(f"cannot create a junction here: {result.stdout}{result.stderr}")
+
+
+@pytest.mark.parametrize("kind", ["symlink", "junction"])
+def test_links_and_junctions_are_never_followed(tmp_path, kind):
+    plan = _dense_plan((32, 64, 64))
+    target = _abandoned_spill_dir(tmp_path / "real_spill", plan)
+    link = tmp_path / "linked_spill"
+    _make_link(link, target, kind)
+    before = _snapshot(target)
+    with pytest.raises(chunk_spill.SpillError, match="link|junction|reparse"):
+        chunk_spill.preflight(_args(tmp_path, link), plan, remove_stale=True)
+    assert _snapshot(target) == before and os.path.lexists(link)
+
+
+def test_a_missing_drive_or_share_fails_promptly(tmp_path):
+    import string
+    import subprocess
+    import sys
+
+    if sys.platform != "win32":
+        pytest.skip("drive letters are Windows-only")
+    free = next((c for c in reversed(string.ascii_uppercase) if not Path(f"{c}:/").exists()), None)
+    if free is None:
+        pytest.skip("no unused drive letter")
+    code = (
+        "from pathlib import Path\nfrom types import SimpleNamespace\n"
+        "from vesuvius.ink_detection.inference import chunk_spill as c\n"
+        f"try:\n    c._existing_parent(Path('{free}:/spill/x'))\nexcept c.SpillError as e:\n    print('REFUSED', e)\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
+                            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    assert "REFUSED" in result.stdout and "not available" in result.stdout, result.stderr[-2000:]
+
+
+@pytest.mark.parametrize("cap, match", [
+    (1e-12, "positive finite|minimum"),
+    (CHUNK_BYTES / 2**30, "minimum"),
+    (1.5 * CHUNK_BYTES / 2**30, "minimum"),
+    (1e300, "finite"),
+    (float("inf"), "finite"),
+])
+def test_unusable_caps_are_refused_before_any_output(tmp_path, monkeypatch, cap, match):
+    plan = _dense_plan((32, 64, 64))
+    with pytest.raises(chunk_spill.SpillError, match=match):
+        _command(tmp_path, monkeypatch, plan, "out.zarr", cap=cap)
+    assert not (tmp_path / "out.zarr").exists() and not (tmp_path / "out.zarr.accum-spill").exists()
+
+
+def test_the_minimum_cap_is_two_of_the_largest_chunks(tmp_path):
+    plan = _dense_plan((32, 64, 64))
+    args = _args(tmp_path, None)
+    args.accumulator_max_gb = 2 * CHUNK_BYTES / 2**30
+    assert chunk_spill.preflight(args, plan).max_bytes == 2 * CHUNK_BYTES
+    clamped = _dense_plan((24, 40, 40), chunk=16)  # edge chunks are smaller; the largest decides
+    args.accumulator_max_gb = 2 * CHUNK_BYTES / 2**30
+    assert chunk_spill.preflight(args, clamped).max_bytes == 2 * CHUNK_BYTES
+
+
+_HOLDER = r"""
+import sys
+from pathlib import Path
+import numpy as np
+sys.path.insert(0, sys.argv[1])
+import test_native_chunk_spill as t
+from vesuvius.ink_detection.inference import chunk_spill
+plan = t._dense_plan((32, 64, 64))
+acc = chunk_spill.SpillingChunkAccumulator3D(
+    output=np.zeros(plan.array_shape_zyx, np.uint8), target_chunks=set(plan.target_chunks),
+    contribution_counts=plan.contribution_counts, chunk_shape_zyx=plan.chunk_shape_zyx,
+    max_bytes=t.CHUNK_BYTES, spill_dir=Path(sys.argv[2]))
+weights = np.ones(plan.patch_size_zyx, np.float32)
+for patch in plan.patches[:6]:
+    acc.add_patch(patch_start_zyx=(patch.z0, patch.y0, patch.x0),
+                  probabilities=np.full(plan.patch_size_zyx, 0.5, np.float32), weights=weights)
+print("READY", flush=True)
+if sys.argv[3] == "die":
+    import os
+    os._exit(9)  # a hard kill: no cleanup runs
+sys.stdin.read()
+acc.close()
+"""
+
+
+def _holder(tmp_path, spill, mode):
+    import subprocess
+    import sys
+
+    script = tmp_path / "holder.py"
+    script.write_text(_HOLDER, encoding="utf-8")
+    child = subprocess.Popen(
+        [sys.executable, str(script), str(Path(__file__).parent), str(spill), mode],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    assert child.stdout.readline().strip() == "READY", child.stderr.read()[-2000:]
+    return child
+
+
+def test_another_process_live_spill_dir_is_refused_then_cleaned_by_its_owner(tmp_path):
+    plan = _dense_plan((32, 64, 64))
+    spill = tmp_path / "spill"
+    child = _holder(tmp_path, spill, "hold")
+    try:
+        before = _snapshot(spill)
+        with pytest.raises(chunk_spill.SpillError, match="in use"):
+            chunk_spill.preflight(_args(tmp_path, spill), plan, remove_stale=True)
+        assert _snapshot(spill) == before
+    finally:
+        child.communicate("", timeout=120)
+    assert child.returncode == 0 and not spill.exists()
+
+
+def test_a_hard_killed_runs_spill_dir_is_stale_and_removed_with_overwrite(tmp_path):
+    plan = _dense_plan((32, 64, 64))
+    spill = tmp_path / "spill"
+    child = _holder(tmp_path, spill, "die")
+    child.communicate(timeout=120)
+    assert child.returncode == 9 and any(spill.glob("*.f32"))
+    with pytest.raises(chunk_spill.SpillError, match="already exists"):
+        chunk_spill.preflight(_args(tmp_path, spill), plan)
+    chunk_spill.preflight(_args(tmp_path, spill), plan, remove_stale=True)
+    assert not spill.exists()
+
+
+@pytest.mark.parametrize("value", [1e-12, 0.0, -1.0, float("nan"), float("inf"), 1e300])
+def test_cap_bytes_refuses_unrepresentable_values_even_for_empty_plans(value):
+    with pytest.raises(chunk_spill.SpillError, match="positive finite"):
+        chunk_spill.cap_bytes(SimpleNamespace(accumulator_max_gb=value))
+    empty = dataclasses.replace(_dense_plan((32, 64, 64)), target_chunks=frozenset(), patches=(),
+                                contribution_counts={})
+    with pytest.raises(chunk_spill.SpillError, match="positive finite"):
+        chunk_spill.validated_cap_bytes(SimpleNamespace(accumulator_max_gb=value), empty)

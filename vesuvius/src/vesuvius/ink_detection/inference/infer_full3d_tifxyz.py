@@ -185,8 +185,9 @@ def parse_args(argv: Sequence[str] | None = None):
         (args.prefetch_factor > 0, "--prefetch-factor must be positive"),
         (args.downsample_workers > 0, "--downsample-workers must be positive"),
         (
-            args.accumulator_max_gb is None or args.accumulator_max_gb > 0,
-            "--accumulator-max-gb must be positive",
+            args.accumulator_max_gb is None
+            or (math.isfinite(args.accumulator_max_gb) and args.accumulator_max_gb > 0),
+            "--accumulator-max-gb must be a positive finite number",
         ),
         (
             args.accumulator_spill_dir is None or args.accumulator_max_gb is not None,
