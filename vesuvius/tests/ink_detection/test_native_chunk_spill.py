@@ -734,6 +734,81 @@ def test_close_keeps_a_folder_whose_marker_belongs_to_another_run(tmp_path):
     assert (spill / chunk_spill.MARKER).read_text(encoding="utf-8") == other
 
 
+def _spilling_run(spill, plan, patches=6):
+    accumulator = chunk_spill.SpillingChunkAccumulator3D(
+        output=np.zeros(plan.array_shape_zyx, np.uint8), target_chunks=set(plan.target_chunks),
+        contribution_counts=plan.contribution_counts, chunk_shape_zyx=plan.chunk_shape_zyx,
+        max_bytes=CHUNK_BYTES, spill_dir=spill,
+    )
+    weights = np.ones(plan.patch_size_zyx, np.float32)
+    for patch in plan.patches[:patches]:
+        accumulator.add_patch(patch_start_zyx=(patch.z0, patch.y0, patch.x0),
+                              probabilities=np.full(plan.patch_size_zyx, 0.5, np.float32), weights=weights)
+    return accumulator
+
+
+@pytest.mark.parametrize("identity", ["lock identity", "marker only", "copied marker"])
+def test_close_never_deletes_another_runs_spill_files_when_its_path_leads_elsewhere(tmp_path, monkeypatch, identity):
+    # Run A's spill path comes to lead to run B's spill directory (on POSIX a live run's
+    # directory can be moved or deleted and the path reused). Both runs spill chunks with
+    # the same file names. A must leave every one of B's files and its marker untouched.
+    plan = _dense_plan((32, 64, 64))
+    run_a = _spilling_run(tmp_path / "a" / "spill", plan)
+    run_b = _spilling_run(tmp_path / "b" / "spill", plan)
+    shared = {p.name for p in run_a.spill_dir.glob("*.f32")} & {p.name for p in run_b.spill_dir.glob("*.f32")}
+    assert shared  # the collision that made the old close() delete B's files
+    if identity == "marker only":  # a file system that reports no file identity
+        monkeypatch.setattr(chunk_spill._RunLock, "is_file", lambda self, path: None)
+    if identity == "copied marker":  # a copied marker must not outweigh the lock identity
+        (run_b.spill_dir / chunk_spill.MARKER).write_bytes((run_a.spill_dir / chunk_spill.MARKER).read_bytes())
+    before = _snapshot(run_b.spill_dir)
+    run_a.spill_dir = run_b.spill_dir
+    run_a.close()
+    assert _snapshot(run_b.spill_dir) == before
+    monkeypatch.undo()
+    if identity == "copied marker":
+        run_b._lock.release()  # B's marker was overwritten above, so B rightly refuses to clean up
+    else:
+        run_b.close()
+        assert not run_b.spill_dir.exists()
+
+
+@pytest.mark.parametrize("kind", ["symlink", "junction"])
+@pytest.mark.parametrize("store", ["output", "input volume"])
+def test_spill_dirs_reaching_a_store_through_a_linked_parent_are_refused(tmp_path, kind, store):
+    plan = dataclasses.replace(_dense_plan((32, 64, 64)), volume_path=str(tmp_path / "in" / "volume.zarr"))
+    target = tmp_path / "data" / "out.zarr" if store == "output" else tmp_path / "in" / "volume.zarr"
+    target.mkdir(parents=True)
+    (target / "keep.txt").write_text("keep")
+    link = tmp_path / "alias"
+    _make_link(link, target, kind)
+    try:
+        before = _snapshot(target)
+        args = SimpleNamespace(output_zarr=tmp_path / "data" / "out.zarr", accumulator_max_gb=0.001,
+                               accumulator_spill_dir=link / "spill", checkpoint=None, tifxyz_dir=None)
+        with pytest.raises(chunk_spill.SpillError, match="inside the"):
+            chunk_spill.preflight(args, plan, remove_stale=True)
+        assert _snapshot(target) == before
+    finally:
+        os.rmdir(link) if os.name == "nt" else os.unlink(link)  # removes the link, never its target
+
+
+@pytest.mark.parametrize("planted", [".tmp", ".f32"])
+def test_a_foreign_file_at_a_spill_name_is_never_adopted_overwritten_or_deleted(tmp_path, planted):
+    plan = _dense_plan((32, 64, 64))
+    spill = tmp_path / "spill"
+    accumulator = _spilling_run(spill, plan, patches=2)
+    victim = next(iter(accumulator.buffers))
+    foreign = spill / f"{victim.z}_{victim.y}_{victim.x}{planted}"
+    foreign.write_bytes(b"not written by this run")
+    with pytest.raises(chunk_spill.SpillError, match="not written by this run"):
+        accumulator._spill(victim)
+    assert foreign.name not in accumulator._owned
+    accumulator.close()
+    assert foreign.read_bytes() == b"not written by this run"
+    assert sorted(p.name for p in spill.iterdir()) == [foreign.name]  # only the foreign file is left
+
+
 @pytest.mark.parametrize("where", ["output-parent", "output", "inside-output", "checkpoint-parent", "segment",
                                    "inside-input-volume", "input-volume-parent"])
 def test_spill_dirs_overlapping_inputs_or_output_are_refused(tmp_path, where):

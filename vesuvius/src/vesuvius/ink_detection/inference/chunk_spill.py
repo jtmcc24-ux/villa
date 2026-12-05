@@ -274,6 +274,17 @@ def _absolute(path) -> Path:
     return Path(os.path.abspath(os.fspath(path)))
 
 
+def _forms(path) -> tuple[Path, ...]:
+    """``path`` as written (absolute) and with links, junctions and short names resolved."""
+
+    absolute = _absolute(path)
+    try:
+        resolved = Path(os.path.realpath(absolute))
+    except (OSError, ValueError):
+        return (absolute,)
+    return (absolute,) if resolved == absolute else (absolute, resolved)
+
+
 def _is_filesystem_root(path) -> bool:
     absolute = _absolute(path)
     return absolute.parent == absolute
@@ -345,10 +356,14 @@ def validated_cap_bytes(args, plan) -> int | None:
 
 
 def _check_spill_location(spill_dir: Path, args, plan) -> None:
-    """Refuse spill directories that are a root or would hold the run's inputs or output."""
+    """Refuse spill directories that are a root or would hold the run's inputs or output.
 
-    spill = _absolute(spill_dir)
-    if _is_filesystem_root(spill):
+    Paths are compared both as written and resolved, so a link or junction on
+    either path cannot hide an overlap.
+    """
+
+    spills = _forms(spill_dir)
+    if any(_is_filesystem_root(spill) for spill in spills):
         raise SpillError(f"The accumulator spill directory {spill_dir} is a filesystem root")
     protected = [
         ("output", getattr(args, "output_zarr", None), True),
@@ -361,17 +376,18 @@ def _check_spill_location(spill_dir: Path, args, plan) -> None:
     for name, path, is_store in protected:
         if path is None:
             continue
-        target = _absolute(path)
-        if _within(target, spill):
-            raise SpillError(
-                f"The accumulator spill directory {spill_dir} is or contains the {name} {path}; "
-                "choose a separate --accumulator-spill-dir."
-            )
-        if is_store and _within(spill, target):
-            raise SpillError(
-                f"The accumulator spill directory {spill_dir} lies inside the {name} {path}; "
-                "choose a separate --accumulator-spill-dir."
-            )
+        for target in _forms(path):
+            for spill in spills:
+                if _within(target, spill):
+                    raise SpillError(
+                        f"The accumulator spill directory {spill_dir} is or contains the {name} {path}; "
+                        "choose a separate --accumulator-spill-dir."
+                    )
+                if is_store and _within(spill, target):
+                    raise SpillError(
+                        f"The accumulator spill directory {spill_dir} lies inside the {name} {path}; "
+                        "choose a separate --accumulator-spill-dir."
+                    )
 
 
 def _marker_text(token: str) -> str:
@@ -429,6 +445,19 @@ class _RunLock:
             os.close(self._fd)
             self._fd = None
             raise
+
+    def is_file(self, path: Path) -> bool | None:
+        """Whether ``path`` is the very file this lock holds open; None if that cannot be told."""
+
+        if self._fd is None:
+            return None
+        try:
+            held, present = os.fstat(self._fd), os.lstat(path)
+        except OSError:
+            return False
+        if not held.st_ino or not present.st_ino:
+            return None  # the file system reports no file identity
+        return (held.st_dev, held.st_ino) == (present.st_dev, present.st_ino)
 
     def release(self) -> None:
         if self._fd is None:
@@ -673,12 +702,21 @@ class SpillingChunkAccumulator3D(CheckedChunkAccumulator3D):
         crc = zlib.crc32(np.ascontiguousarray(weight).view(np.uint8), crc)
         path = self._path(chunk)
         tmp = path.with_suffix(".tmp")
+        # Names are created exclusively, so a file this run did not create is never
+        # adopted, overwritten or (later) deleted as its own. A name becomes owned
+        # only after this run created the file behind it.
+        if os.path.lexists(path):
+            raise SpillError(f"Accumulator spill file {path} already exists and was not written by this run")
+        try:
+            handle = open(tmp, "xb")
+        except FileExistsError:
+            raise SpillError(f"Accumulator spill file {tmp} already exists and was not written by this run") from None
         self._owned.add(tmp.name)
-        with open(tmp, "wb") as handle:
+        with handle:
             handle.write(np.ascontiguousarray(probability).view(np.uint8))
             handle.write(np.ascontiguousarray(weight).view(np.uint8))
-        self._owned.add(path.name)
         os.replace(tmp, path)
+        self._owned.add(path.name)
         self._owned.discard(tmp.name)
         self.stats["write_seconds"] += time.perf_counter() - start
         self._spilled[chunk] = (nbytes, crc)
@@ -746,8 +784,11 @@ class SpillingChunkAccumulator3D(CheckedChunkAccumulator3D):
     def close(self) -> None:
         """Delete this run's files and its spill directory (also after errors and interruptions).
 
-        Only files this run created are deleted, never recursively; the
-        directory itself is removed only if nothing else is left in it.
+        Nothing is deleted until the directory is shown to still be this run's:
+        its lock file must be the file this run holds open (where the file
+        system reports file identity) and its marker must carry this run's
+        token. Then only the file names this run created are deleted, never
+        recursively, and the directory is removed only if nothing else is left.
         """
 
         if self._closed:
@@ -762,23 +803,27 @@ class SpillingChunkAccumulator3D(CheckedChunkAccumulator3D):
                     "Accumulator spill directory %s was replaced during the run; left untouched", directory
                 )
                 return
+            if self._lock is None:
+                directory.rmdir()  # created by this run but never locked: removed only if empty
+                return
+            if not self._owns(directory):
+                LOGGER.warning(
+                    "Accumulator spill directory %s can no longer be shown to belong to this run "
+                    "(another run's lock or marker); left untouched", directory
+                )
+                return
             for name in sorted(self._owned):
                 try:
                     (directory / name).unlink(missing_ok=True)
                 except OSError as exc:
                     LOGGER.warning("Could not remove accumulator spill file %s: %s", directory / name, exc)
             self._owned.clear()
-            if self._lock is None:
-                directory.rmdir()  # created by this run but never locked: removed only if empty
-                return
-            if _marker_token(directory / MARKER) != self._token:
-                if (directory / MARKER).exists():
-                    LOGGER.warning(
-                        "Accumulator spill directory %s carries another run's marker; left in place", directory
-                    )
-                    return
-            else:
-                (directory / MARKER).unlink()
+            (directory / MARKER).unlink(missing_ok=True)
+            # Known limitation: between releasing the lock and deleting the lock file,
+            # another process may open the lock file (for example a concurrent
+            # --overwrite check). It then refuses (the marker is already gone), but on
+            # Windows the lock file cannot be deleted, so a directory holding only
+            # the lock file is left for manual removal. Nothing else is touched.
             self._lock.release()
             (directory / LOCK).unlink(missing_ok=True)
             directory.rmdir()
@@ -787,6 +832,19 @@ class SpillingChunkAccumulator3D(CheckedChunkAccumulator3D):
         finally:
             if self._lock is not None:
                 self._lock.release()
+
+    def _owns(self, directory: Path) -> bool:
+        """Whether ``directory`` is still this run's: same lock file, and this run's marker (if written)."""
+
+        same_lock = self._lock.is_file(directory / LOCK)
+        if same_lock is False:
+            return False
+        marker = directory / MARKER
+        if os.path.lexists(marker):
+            return _marker_token(marker) == self._token
+        # No marker: acceptable only if the lock proves the directory and no file was spilled
+        # (the marker is written right after the lock, before any spill).
+        return same_lock is True and not self._owned
 
     def summary(self) -> dict:
         return {**self.stats, "max_bytes": self.max_bytes}
