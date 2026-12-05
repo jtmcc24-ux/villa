@@ -116,8 +116,9 @@ def test_region_plan_matches_the_tifxyz_plan_for_the_same_target_chunks():
         overlap=0.5,
         starts_zyx=(0, 0, 0),
         stops_zyx=(12, 12, 12),
-        keep_chunks=lambda chunks: set(tifxyz_plan.target_chunks),
     )
+    # The surface's expanded chunks cover this whole volume, so both plans target every chunk.
+    assert len(tifxyz_plan.target_chunks) == 27
     assert plan.target_chunks == tifxyz_plan.target_chunks
     assert plan.patches == tifxyz_plan.patches
     assert plan.contribution_counts == tifxyz_plan.contribution_counts
@@ -153,19 +154,10 @@ def test_z_range_plan_writes_only_the_chunks_it_touches():
     assert all(patch.z0 + 4 > 4 for patch in plan.patches)
 
 
-def test_region_plan_filters_and_truncates_but_rejects_foreign_chunks():
-    keep_one = lambda chunks: {native.ChunkId(1, 1, 1)}
-    plan = _region_plan(keep_chunks=keep_one)
-    assert plan.target_chunks == {native.ChunkId(1, 1, 1)}
-    assert len(plan.occupied_chunks) == 8
-    plan = _region_plan(keep_chunks=lambda chunks: set())
-    assert plan.target_chunks == frozenset() and plan.patches == ()
+def test_region_plan_truncates_to_the_first_target_chunks():
     plan = _region_plan(max_target_chunks=2)
+    assert len(plan.occupied_chunks) == 8
     assert plan.target_chunks == set(sorted(plan.occupied_chunks)[:2])
-    with pytest.raises(ValueError, match="outside the region"):
-        _region_plan(
-            stops_zyx=(4, 4, 4), keep_chunks=lambda chunks: {native.ChunkId(1, 1, 1)}
-        )
 
 
 @pytest.mark.parametrize(
@@ -196,6 +188,12 @@ def test_parse_args_forwards_execution_options_and_rejects_segment_options(tmp_p
     for bad in (
         ["--chunk-halo", "2"],
         ["--write-region=occupied"],
+        # Abbreviations the tifxyz parser would otherwise accept and this command ignore.
+        ["--chunk-h", "2"],
+        ["--chunk_h=2"],
+        ["--chunk-h", "1"],
+        ["--write-reg", "occupied"],
+        ["--write_r=occupied"],
         ["--bbox", "0", "0", "0", "1", "1", "1", "--z-range", "0", "1"],
         ["--batch-size", "0"],
         ["--skip-chunks-below", "1"],
@@ -220,6 +218,18 @@ def test_checkpoints_that_need_a_segment_or_are_flat_are_refused(monkeypatch, mo
     args = region.parse_args(["vol.zarr", "model.pth", "out.zarr", "--plan-only"])
     with pytest.raises(ValueError, match="full_3d"):
         region.run_command(args)
+
+
+def test_unsuitable_checkpoints_are_refused_before_model_or_output(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        native, "_load_checkpoint_config", lambda path: (object(), _config("full_3d_single_wrap"))
+    )
+    monkeypatch.setattr(native, "_load_native_model", lambda *a: pytest.fail("no model"))
+    output = tmp_path / "never.zarr"
+    args = region.parse_args(["vol.zarr", "model.pth", str(output)])
+    with pytest.raises(ValueError, match="full_3d"):
+        region.run_command(args)
+    assert not output.exists()
 
 
 def test_dataset_without_a_segment_reads_ct_only_and_single_wrap_needs_one(monkeypatch):

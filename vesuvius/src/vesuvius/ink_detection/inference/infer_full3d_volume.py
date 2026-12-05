@@ -15,7 +15,7 @@ from __future__ import annotations
 import argparse
 import logging
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Sequence
 
 import torch
 
@@ -26,6 +26,19 @@ LOGGER = logging.getLogger("vesuvius.ink_detection.inference.infer_full3d_volume
 SUPPORTED_MODES = frozenset({"full_3d"})
 # Options of the tifxyz command that only make sense with a segment.
 SEGMENT_ONLY_OPTIONS = ("--chunk-halo", "--chunk_halo", "--write-region", "--write_region")
+
+
+def _segment_only_option(item: str) -> str | None:
+    """The segment-only option ``item`` names, also as ``name=value`` or an abbreviation.
+
+    The tifxyz parser accepts unambiguous prefixes (``--chunk-h``), so exact
+    matching alone would let an abbreviation through and be silently ignored.
+    """
+
+    name = item.split("=", 1)[0]
+    if not name.startswith("--") or len(name) <= 2:
+        return None
+    return next((option for option in SEGMENT_ONLY_OPTIONS if option.startswith(name)), None)
 
 
 def region_box_zyx(
@@ -99,21 +112,17 @@ def build_region_plan(
     overlap: float,
     starts_zyx: Sequence[int],
     stops_zyx: Sequence[int],
-    keep_chunks: Callable[[set[native.ChunkId]], set[native.ChunkId]] | None = None,
     max_target_chunks: int | None = None,
 ) -> native.NativePlan:
     """Plan every chunk intersecting a box on the tifxyz command's patch grid.
 
-    ``keep_chunks`` optionally filters the region's chunks (a caller's own
-    selection). Output is written for whole chunks, so the written box is the
-    region rounded out to chunk boundaries.
+    Output is written for whole chunks, so the written box is the region
+    rounded out to chunk boundaries. Sizes and overlap are validated by
+    ``plan_target_chunks``; only the checks it cannot make are here.
     """
 
     array_shape_zyx = native._validate_zyx_shape("array_shape_zyx", array_shape_zyx)
-    chunk_shape_zyx = native._validate_zyx_shape("chunk_shape_zyx", chunk_shape_zyx)
     patch_size_zyx = native._validate_zyx_shape("patch_size_zyx", patch_size_zyx)
-    if not 0.0 <= float(overlap) < 1.0:
-        raise ValueError(f"overlap must be in [0, 1), got {overlap}")
     if max_target_chunks is not None and int(max_target_chunks) <= 0:
         raise ValueError(f"max_target_chunks must be positive, got {max_target_chunks}")
     if any(patch_size_zyx[axis] > array_shape_zyx[axis] for axis in range(3)):
@@ -128,9 +137,7 @@ def build_region_plan(
     )
     if not region:
         raise ValueError(f"Region {tuple(starts_zyx)}-{tuple(stops_zyx)} covers no chunk")
-    target = set(region if keep_chunks is None else keep_chunks(set(region)))
-    if not target <= region:
-        raise ValueError("keep_chunks returned chunks outside the region")
+    target = set(region)
     if max_target_chunks is not None and len(target) > int(max_target_chunks):
         target = set(sorted(target)[: int(max_target_chunks)])
     # The region plays the role of the segment's occupied and expanded chunks.
@@ -178,9 +185,10 @@ def parse_args(argv: Sequence[str] | None = None):
         help="Half-open z-range over the full YX extent.",
     )
     own, rest = parser.parse_known_args(argv)
-    for option in SEGMENT_ONLY_OPTIONS:
-        if any(item == option or item.startswith(option + "=") for item in rest):
-            parser.error(f"{option} applies only to segment-planned inference")
+    for item in rest:
+        option = _segment_only_option(item)
+        if option is not None:
+            parser.error(f"{item.split('=', 1)[0]} ({option}) applies only to segment-planned inference")
     args = native.parse_args([str(own.volume), str(own.checkpoint), str(own.output_zarr), *rest])
     args.tifxyz_dir = None
     for name, value in vars(own).items():
@@ -256,8 +264,6 @@ def run_command(args) -> int:
         chunks_zyx=plan.chunk_shape_zyx,
         overwrite=args.overwrite,
     )
-    if config.data.mode not in SUPPORTED_MODES:
-        raise ValueError(f"Segmentation-free inference needs mode 'full_3d', got {config.data.mode!r}")
     dataset = native.NativePatchDataset(
         tifxyz_dir=None,
         volume_path=plan.volume_path,
