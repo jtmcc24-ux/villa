@@ -153,11 +153,13 @@ def parse_args(argv: Sequence[str] | None = None):
         default="lex",
         help=(
             "Patch execution order. 'lex' runs patches in planned (z, y, x) order. "
-            "'auto' runs them in a verified exact order (every pair of overlapping "
-            "patches keeps its planned relative order, so outputs are identical) "
-            "when that is predicted to hold fewer chunk buffers in memory at once, "
-            "e.g. for z-ranges much thinner than their yx extent; otherwise it keeps "
-            "'lex'. The prediction is logged before inference."
+            "'auto' runs them in a verified order in which every pair of overlapping "
+            "patches keeps its planned relative order, so each voxel accumulates the "
+            "same predictions in the same order, when that is predicted to hold fewer "
+            "chunk buffers in memory at once, e.g. for z-ranges much thinner than their "
+            "yx extent. Reordering also regroups patches into batches, which can change "
+            "a model's predictions, so 'auto' keeps 'lex' unless every batch holds one "
+            "patch (--batch-size 1 on one device). The decision is logged before inference."
         ),
     )
     parser.add_argument("--plan-only", action="store_true")
@@ -960,10 +962,31 @@ def log_patch_order(choice: patch_order_lib.OrderChoice) -> None:
     )
 
 
+def effective_batch_size(args) -> int:
+    """Patches per loader batch: --batch-size on each of the selected GPUs."""
+
+    return int(getattr(args, "batch_size", 1)) * max(1, len(getattr(args, "gpu_ids", None) or ()))
+
+
 def choose_execution_order(args, plan: NativePlan) -> tuple[int, ...] | None:
-    """Return patch indices in execution order, or None for the planned order."""
+    """Return patch indices in execution order, or None for the planned order.
+
+    Used both by --plan-only and before inference, so both report the same
+    decision.
+    """
 
     if getattr(args, "patch_order", "lex") != "auto":
+        return None
+    batch = effective_batch_size(args)
+    if batch > 1:
+        # The overlapping-pair argument covers accumulation only. Reordering
+        # regroups patches into batches, and a model's output for one patch can
+        # depend on its batch, so reorder only single-patch batches.
+        LOGGER.info(
+            "Patch order: planned (lex) (effective batch size %d > 1: exactness is only verified "
+            "for single-patch batches)",
+            batch,
+        )
         return None
     choice = patch_order_lib.choose_patch_order(plan)
     log_patch_order(choice)
@@ -981,11 +1004,10 @@ def run_native_inference(
 ) -> None:
     """Execute native patch loading, prediction, and chunk accumulation."""
 
-    effective_batch_size = int(args.batch_size) * max(1, len(args.gpu_ids))
     order = choose_execution_order(args, plan)
     loader_kwargs = {
         "dataset": dataset,
-        "batch_size": effective_batch_size,
+        "batch_size": effective_batch_size(args),
         "shuffle": False,
         # A verified exact permutation of the planned patches, or planned order.
         "sampler": None if order is None else list(order),

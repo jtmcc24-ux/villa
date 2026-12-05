@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import sys
 import math
 from types import SimpleNamespace
 
@@ -221,7 +222,7 @@ def test_cli_option_defaults_to_lex():
         native.parse_args([*common, "--patch-order", "wavefront"])
 
 
-def _run_command(tmp_path, monkeypatch, plan, patch_order_mode, name, seen):
+def _run_command(tmp_path, monkeypatch, plan, patch_order_mode, name, seen, *, batch_size=1):
     from vesuvius.ink_detection.config import NormalizationConfig
 
     config = SimpleNamespace(data=SimpleNamespace(
@@ -253,7 +254,7 @@ def _run_command(tmp_path, monkeypatch, plan, patch_order_mode, name, seen):
     args = SimpleNamespace(
         plan_only=False, checkpoint=tmp_path / "model.ckpt", tifxyz_dir=tmp_path, output_zarr=output,
         resolution="0", overwrite=False, blend_mode="gaussian", tta=False, tta_batch_size=None,
-        batch_size=2, gpu_ids=[], num_workers=0, prefetch_factor=2, cache_dir=None,
+        batch_size=batch_size, gpu_ids=[], num_workers=0, prefetch_factor=2, cache_dir=None,
         cache_max_gb=None, downsample_workers=1, patch_order=patch_order_mode,
     )
     assert native.run_command(args) == 0
@@ -290,6 +291,123 @@ def test_plan_only_reports_the_prediction(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(native, "_plan_from_args", lambda args: (plan, object(), None))
     monkeypatch.setattr(native, "_load_native_model", lambda *a: pytest.fail("model loaded"))
     caplog.set_level(logging.INFO)
-    args = SimpleNamespace(plan_only=True, patch_order="auto")
+    args = SimpleNamespace(plan_only=True, patch_order="auto", batch_size=1, gpu_ids=[])
     assert native.run_command(args) == 0
     assert "predicted peak open chunks" in caplog.text
+
+
+# --- Phase 8B: batch composition, empty plans, planning limits, shared helper ------
+
+
+@pytest.mark.parametrize("batch_size, gpu_ids", [(2, []), (1, [0, 1]), (3, [0])])
+def test_auto_keeps_lex_unless_every_batch_holds_one_patch(batch_size, gpu_ids, caplog):
+    plan = _dense_plan((64, 160, 192))
+    assert patch_order.choose_patch_order(plan).order is not None  # a reorder would help here
+    caplog.set_level(logging.INFO)
+    args = SimpleNamespace(patch_order="auto", batch_size=batch_size, gpu_ids=gpu_ids)
+    assert native.effective_batch_size(args) == batch_size * max(1, len(gpu_ids))
+    if native.effective_batch_size(args) == 1:
+        assert native.choose_execution_order(args, plan) is not None
+    else:
+        assert native.choose_execution_order(args, plan) is None
+        assert "effective batch size" in caplog.text and "Patch order: planned (lex)" in caplog.text
+
+
+@pytest.mark.parametrize("batch_size, gpu_ids, reordered", [(1, [], True), (2, [], False), (1, [0, 1], False)])
+def test_plan_only_reports_the_same_decision_as_execution(tmp_path, monkeypatch, caplog, batch_size, gpu_ids,
+                                                          reordered):
+    plan = _dense_plan((64, 160, 192))
+    monkeypatch.setattr(native, "_plan_from_args", lambda args: (plan, object(), None))
+    monkeypatch.setattr(native, "_load_native_model", lambda *a: pytest.fail("model loaded"))
+    caplog.set_level(logging.INFO)
+    args = SimpleNamespace(plan_only=True, patch_order="auto", batch_size=batch_size, gpu_ids=gpu_ids)
+    assert native.run_command(args) == 0
+    decision = lambda: [r.getMessage() for r in caplog.records if r.getMessage().startswith("Patch order")]
+    planned = decision()
+    caplog.clear()
+    executed = native.choose_execution_order(SimpleNamespace(patch_order="auto", batch_size=batch_size,
+                                                             gpu_ids=gpu_ids), plan)
+    assert (executed is not None) == reordered
+    assert len(planned) == 1 and planned == decision()
+    assert planned[0].startswith("Patch order: key") == reordered
+
+
+def test_command_with_batches_of_two_keeps_the_planned_order(tmp_path, monkeypatch, caplog):
+    plan = _dense_plan((64, 160, 192))
+    seen = []
+    caplog.set_level(logging.INFO)
+    _run_command(tmp_path, monkeypatch, plan, "auto", "auto2.zarr", seen, batch_size=2)
+    assert seen == [(p.z0, p.y0, p.x0) for p in plan.patches]
+    assert "effective batch size 2 > 1" in caplog.text
+
+
+@pytest.mark.parametrize("n", [0, 1, 2])
+def test_empty_and_tiny_plans_keep_the_planned_order(n):
+    plan = _dense_plan((64, 64, 64))
+    small = native.NativePlan(**{**plan.__dict__, "patches": plan.patches[:n],
+                                 "target_chunks": frozenset() if n == 0 else plan.target_chunks,
+                                 "contribution_counts": {} if n == 0 else plan.contribution_counts})
+    choice = patch_order.choose_patch_order(small)
+    assert choice.order is None
+    if n == 0:
+        assert choice.reason == "fewer than three patches" and choice.lex_peak_bytes == 0
+
+
+def test_plans_beyond_the_planning_limits_keep_the_planned_order(monkeypatch):
+    plan = _dense_plan((64, 512, 512))
+    cells, offsets = patch_order.pair_search_size(plan.patches, plan.patch_size_zyx)
+    assert patch_order.choose_patch_order(plan).order is not None
+    monkeypatch.setattr(patch_order, "MAX_PAIR_GRID_CELLS", cells - 1)
+    choice = patch_order.choose_patch_order(plan)
+    assert choice.order is None and "grid cells" in choice.reason
+    monkeypatch.setattr(patch_order, "MAX_PAIR_GRID_CELLS", cells)
+    monkeypatch.setattr(patch_order, "MAX_PAIR_OFFSETS", offsets - 1)
+    assert patch_order.choose_patch_order(plan).order is None
+
+
+def test_pathological_overlap_is_refused_without_allocating_the_grid():
+    # A whole-scroll start grid at stride 3 would need ~3e10 cells (~239 GiB).
+    axis = lambda n: np.arange(n, dtype=np.int64) * 3
+    patches = [native.PatchSpec(int(z), int(y), int(x)) for z, y, x in zip(axis(4000), axis(4000), axis(4000))]
+    cells, offsets = patch_order.pair_search_size(patches, (256, 256, 256))
+    assert cells == 4000**3 and cells > patch_order.MAX_PAIR_GRID_CELLS and offsets > patch_order.MAX_PAIR_OFFSETS
+
+
+@pytest.mark.parametrize("name", sorted(FIXTURES))
+def test_incidence_equals_the_shared_chunk_helper(name):
+    plan = _dense_plan(**FIXTURES[name])
+    incidence = patch_order._Incidence(plan)
+    direct = sorted(
+        ((c.z, c.y, c.x), i)
+        for i, p in enumerate(plan.patches)
+        for c in native.chunks_overlapping_box(
+            (p.z0, p.y0, p.x0), tuple(v + s for v, s in zip((p.z0, p.y0, p.x0), plan.patch_size_zyx)),
+            chunk_shape_zyx=plan.chunk_shape_zyx, array_shape_zyx=plan.array_shape_zyx)
+        if c in plan.target_chunks
+    )
+    got = sorted(
+        (tuple(int(v) for v in incidence.chunk_zyx[k]), int(patch))
+        for k, (start, count) in enumerate(zip(incidence.starts_at, incidence.counts))
+        for patch in incidence.patch[start:start + count]
+    )
+    assert got == direct and incidence.matches(plan.contribution_counts)
+
+
+def test_plans_from_a_second_module_copy_still_get_an_order():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_tifxyz_second_copy", native.__file__)
+    copy = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = copy  # as under python -m, where the plan's module is __main__
+    try:
+        spec.loader.exec_module(copy)
+        plan = _dense_plan((64, 160, 192))
+        foreign = copy.NativePlan(
+            **{**plan.__dict__,
+               "patches": tuple(copy.PatchSpec(p.z0, p.y0, p.x0) for p in plan.patches),
+               "target_chunks": frozenset(copy.ChunkId(c.z, c.y, c.x) for c in plan.target_chunks),
+               "contribution_counts": {copy.ChunkId(c.z, c.y, c.x): n for c, n in plan.contribution_counts.items()}})
+        assert patch_order._plan_module(foreign) is copy
+        assert patch_order.choose_patch_order(foreign).order == patch_order.choose_patch_order(plan).order
+    finally:
+        del sys.modules[spec.name]
